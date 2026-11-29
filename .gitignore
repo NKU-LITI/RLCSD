@@ -3,7 +3,8 @@ __pycache__/
 *.py[cod]
 *.so
 *.egg-info/
-
+*outputs/
+*outputs_kim/
 # Local data, checkpoints, logs
 data/
 !third_party/verl/verl/trainer/config/data/
@@ -21,3 +22,12 @@ wandb/
 
 # OS
 .DS_Store
+
+# Local cache
+/.cache/
+/.codeflicker/
+__pycache__/
+*.pyc
+
+# Local environment
+/env_before_install.txt

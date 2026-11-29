@@ -84,6 +84,26 @@ def _content_to_text(content):
     return str(content)
 
 
+def _messages_to_assistant_text(messages):
+    if isinstance(messages, np.ndarray):
+        messages = messages.tolist()
+    if not isinstance(messages, list):
+        return _content_to_text(messages).strip()
+
+    assistant_parts = []
+    fallback_parts = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        text = _content_to_text(message.get("content", "")).strip()
+        if not text:
+            continue
+        fallback_parts.append(text)
+        if message.get("role") == "assistant":
+            assistant_parts.append(text)
+    return "\n".join(assistant_parts or fallback_parts).strip()
+
+
 def _raw_prompt_to_problem(raw_prompt):
     if isinstance(raw_prompt, np.ndarray):
         raw_prompt = raw_prompt.tolist()
@@ -275,7 +295,9 @@ def _collapse_repeated_to_batch(values, batch_size):
     return [values[i * repeat_factor] for i in range(batch_size)]
 
 
-def _extract_problems_answers_solutions(self, batch: DataProto, raw_prompts=None, reward_models=None, extra_infos=None):
+def _extract_problems_answers_solutions(
+    self, batch: DataProto, raw_prompts=None, reward_models=None, extra_infos=None, targets=None
+):
     """Extract problem texts, GT answers, and GT solutions from the dataset batch."""
     batch_size = len(batch)
     if raw_prompts is None:
@@ -284,10 +306,13 @@ def _extract_problems_answers_solutions(self, batch: DataProto, raw_prompts=None
         reward_models = batch.non_tensor_batch.get("reward_model")
     if extra_infos is None:
         extra_infos = batch.non_tensor_batch.get("extra_info")
+    if targets is None:
+        targets = batch.non_tensor_batch.get("target")
 
     raw_prompts = _collapse_repeated_to_batch(raw_prompts, batch_size) if raw_prompts is not None else None
     reward_models = _collapse_repeated_to_batch(reward_models, batch_size) if reward_models is not None else None
     extra_infos = _collapse_repeated_to_batch(extra_infos, batch_size) if extra_infos is not None else None
+    targets = _collapse_repeated_to_batch(targets, batch_size) if targets is not None else None
 
     problems = []
     ground_truths = []
@@ -309,7 +334,10 @@ def _extract_problems_answers_solutions(self, batch: DataProto, raw_prompts=None
         problems.append(problem)
 
         solution = extra_info.get("solution", "") if isinstance(extra_info, dict) else ""
-        solutions.append(_content_to_text(solution).strip())
+        solution = _content_to_text(solution).strip()
+        if not solution and targets is not None:
+            solution = _messages_to_assistant_text(targets[i])
+        solutions.append(solution)
 
     return problems, ground_truths, solutions
 
@@ -461,7 +489,10 @@ def _generate_rationales(self, batch: DataProto, gen_output: DataProto) -> dict 
         batch,
         raw_prompts=raw_prompts,
         reward_models=batch.non_tensor_batch.get("reward_model"),
-        extra_infos=batch.non_tensor_batch.get("extra_info"))
+        extra_infos=batch.non_tensor_batch.get("extra_info"),
+        targets=(batch.non_tensor_batch.get("target")
+                 if "target" in batch.non_tensor_batch
+                 else gen_output.non_tensor_batch.get("target")))
     payloads = _build_teacher_context_payloads(self, problems, ground_truths, solutions)
     payloads.update({"problems": problems, "ground_truths": ground_truths, "solutions": solutions})
     return payloads

@@ -1,0 +1,8 @@
+torch==2.8.0+cu128
+vllm==0.11.0
+transformers==4.57.1
+numpy==1.26.4
+huggingface_hub==0.36.2
+ray==2.60.1
+tensordict==0.10.0
+torchdata==0.11.0

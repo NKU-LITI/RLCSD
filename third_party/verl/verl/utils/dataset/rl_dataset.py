@@ -165,6 +165,7 @@ class RLHFDataset(Dataset):
         self.truncation = config.get("truncation", "error")
         self.filter_overlong_prompts = config.get("filter_overlong_prompts", True)
         self.apply_chat_template_kwargs = config.get("apply_chat_template_kwargs", {})
+        self.rebuild_opsd_prompts = config.get("rebuild_opsd_prompts", True)
 
         self.tool_config_path = config.get("tool_config_path", None)
         self.tool_schemas = None
@@ -408,7 +409,7 @@ class RLHFDataset(Dataset):
         assert video_offset == len(videos), f"video_offset {video_offset} != len(videos) {len(videos)}"
 
         data_source = str(example.get("data_source", "")).lower()
-        if build_rollout_messages is not None and data_source in OPSD_PROMPT_DATA_SOURCES:
+        if self.rebuild_opsd_prompts and build_rollout_messages is not None and data_source in OPSD_PROMPT_DATA_SOURCES:
             extra_info = example.get("extra_info") or {}
             problem = extra_info.get("problem", "") if isinstance(extra_info, dict) else ""
             if not problem:

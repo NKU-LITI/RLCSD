@@ -62,6 +62,7 @@ VAL_TEMP=$(Y val_temperature 0.6)
 VAL_TOP_P=$(Y val_top_p ${TOP_P})
 VAL_TOP_K=$(Y val_top_k ${TOP_K})
 VAL_BATCH_SIZE=$(Y val_batch_size 16)
+REBUILD_OPSD_PROMPTS=$(Y rebuild_opsd_prompts true)
 SHUFFLE=$(Y shuffle false)
 TEACHER_ENABLE_THINKING=$(Y teacher_enable_thinking true)
 THINKING_SYSTEM_PROMPT=$(Y thinking_system_prompt false)
@@ -197,6 +198,21 @@ for arg in "$@"; do
             ;;
         swanlab_run_id=*|+swanlab_run_id=*)
             SWANLAB_RUN_ID_OVERRIDE="${arg#*=}"
+            ;;
+        model_path=*|+model_path=*)
+            MODEL_PATH="${arg#*=}"
+            ;;
+        learning_rate=*|+learning_rate=*)
+            LR="${arg#*=}"
+            ;;
+        n_gpus_per_node=*|+n_gpus_per_node=*)
+            N_GPUS_PER_NODE="${arg#*=}"
+            ;;
+        experiment_name=*|+experiment_name=*)
+            EXPERIMENT_NAME="${arg#*=}"
+            ;;
+        output_dir=*|+output_dir=*)
+            OUTPUT_DIR="${arg#*=}"
             ;;
         train_dataset=*|+train_dataset=*)
             TRAIN_DATASET="${arg#*=}"
@@ -594,6 +610,7 @@ python3 -m $MAIN \
     data.max_response_length=${MAX_RESP} \
     +data.apply_chat_template_kwargs.enable_thinking=${STUDENT_ENABLE_THINKING} \
     +data.val_apply_chat_template_kwargs.enable_thinking=${VAL_ENABLE_THINKING} \
+    +data.rebuild_opsd_prompts=${REBUILD_OPSD_PROMPTS} \
     +data.thinking_system_prompt=${THINKING_SYSTEM_PROMPT} \
     data.filter_overlong_prompts=True \
     data.truncation=error \
