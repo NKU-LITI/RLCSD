@@ -86,6 +86,39 @@ def _compute_response_info(batch: DataProto) -> dict[str, Any]:
     )
 
 
+@torch.no_grad()
+def compute_on_policy_rollout_metrics(
+    token_level_scores: torch.Tensor, uids, success_threshold: float = 0.5
+) -> dict[str, float]:
+    """Summarize original verifier rewards before expert mixing or filtering.
+
+    Include every real sampled response, including aborted/empty responses.
+    Group by uid rather than row order, since token balancing reorders rows.
+    These are driver-side global counts, not per-worker averages.
+    """
+    scores = token_level_scores.sum(-1).detach().float().cpu()
+    if len(scores) != len(uids):
+        raise ValueError("Expected one uid for every sampled response")
+    groups = defaultdict(list)
+    for uid, success in zip(uids, (scores > success_threshold).tolist(), strict=True):
+        groups[uid].append(success)
+    all_correct = sum(all(successes) for successes in groups.values())
+    all_wrong = sum(not any(successes) for successes in groups.values())
+    count = len(groups)
+    metrics = {
+        "rollout/on_policy_reward/mean": scores.mean().item() if len(scores) else 0.0,
+        "rollout/on_policy_reward/max": scores.max().item() if len(scores) else 0.0,
+        "rollout/on_policy_reward/min": scores.min().item() if len(scores) else 0.0,
+        "rollout/on_policy_success_rate": (scores > success_threshold).float().mean().item() if len(scores) else 0.0,
+        "rollout/on_policy_sample_count": float(len(scores)),
+        "rollout/on_policy_group_count": float(count),
+        "rollout/all_correct_group_count": float(all_correct),
+        "rollout/all_wrong_group_count": float(all_wrong),
+        "rollout/mixed_group_count": float(count - all_correct - all_wrong),
+    }
+    return metrics
+
+
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.

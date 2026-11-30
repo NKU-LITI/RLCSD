@@ -1143,7 +1143,7 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("teacher_log_probs")
         if "teacher_entropy" in data.batch.keys():
             select_keys.append("teacher_entropy")
-        if loss_mode in ("luffy", "hpt"):
+        if loss_mode in ("luffy", "hpt", "grpo_luffy"):
             select_keys.append("expert_mask")
         if loss_mode == "srpo":
             if "token_level_scores" not in data.batch.keys():
@@ -1534,9 +1534,15 @@ class DataParallelPPOActor(BasePPOActor):
                     if loss_mode == "srpo":
                         loss_kwargs["rollout_scores"] = model_inputs["token_level_scores"]
                         loss_kwargs["teacher_available"] = model_inputs.get("teacher_available")
-                    if loss_mode in ("luffy", "hpt"):
+                    if loss_mode in ("luffy", "hpt", "grpo_luffy"):
                         loss_kwargs["expert_mask"] = model_inputs["expert_mask"]
                     pg_loss, pg_metrics = policy_loss_fn(**loss_kwargs)
+                    # Component losses must use the same accumulation scaling
+                    # as actor/pg_loss, rather than an unweighted micro-batch mean.
+                    for component_key in ("actor/grpo_loss", "actor/sft_loss", "actor/luffy_loss"):
+                        if component_key in pg_metrics:
+                            metrics[component_key] = (
+                                metrics.get(component_key, 0.0) + pg_metrics.pop(component_key) * loss_scale_factor)
                     micro_batch_metrics.update(pg_metrics)
 
                     # Skip if using bypass_mode loss (metrics already computed in pg_metrics)
@@ -1555,7 +1561,7 @@ class DataParallelPPOActor(BasePPOActor):
                     policy_loss = pg_loss
                     if calculate_entropy and entropy is not None:
                         entropy_agg = (
-                            entropy.sum() * 0.0 if loss_mode in ("luffy", "hpt") and not response_mask.any()
+                            entropy.sum() * 0.0 if loss_mode in ("luffy", "hpt", "grpo_luffy") and not response_mask.any()
                             else agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
                         )
                         micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item()

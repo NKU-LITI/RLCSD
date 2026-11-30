@@ -92,6 +92,7 @@ Each YAML config selects a method via the `method:` key. Implementations live in
 
 | Key          | Method                                                                                   | Reference                                                                  |
 |--------------|------------------------------------------------------------------------------------------|----------------------------------------------------------------------------|
+| `grpo_luffy` | GRPO with one failed response replaced by an expert only in all-wrong groups; LUFFY off-policy RL on the expert. | This repo |
 | `luffy`      | Mixed online/expert policy gradients with joint group advantages and `p/(p+0.1)` expert probability shaping. | Unify-Post-Training `exp_scripts/train_luffy.sh` |
 | `hpt`        | Switch between online GRPO and expert SFT according to per-query rollout success. | Unify-Post-Training `exp_scripts/train.sh` |
 | `grpo`       | Group Relative Policy Optimization — verifier-only RLVR baseline.                        | Shao et al., 2024 — [arXiv:2402.03300](https://arxiv.org/abs/2402.03300)   |
@@ -223,6 +224,7 @@ existing `scripts/run_kim/opsd.sh` and `rlsd.sh` environment conventions:
 bash scripts/run_kim/luffy.sh
 bash scripts/run_kim/hpt.sh
 bash scripts/run_kim/grpo.sh
+bash scripts/run_kim/grpo_luffy.sh
 ```
 
 By default the scripts resolve `launcher-0` from
@@ -281,6 +283,22 @@ online rollouts; `hybrid/*` metrics report the actor's expert/online mix.
   query's online trajectories with one expert SFT trajectory. Otherwise keep
   its online GRPO trajectories. `hpt_sft_coef=1.0` scales expert SFT.
 
+`grpo_luffy` is available through `scripts/run_kim/grpo_luffy.sh` and
+`configs/run_kim/grpo_luffy.yaml`. It keeps ordinary GRPO for any query with
+at least one successful rollout. For an all-wrong query, it replaces one
+failed response with one trusted expert, keeping group size G, then recomputes
+advantages over G−1 failed rewards and the expert reward of 1. The expert uses
+LUFFY's `-A * p/(p+luffy_mu)` RL surrogate; it does not receive SFT loss.
+For example, with G=8 and no standard-deviation normalization, each remaining
+failed row gets advantage −1/8 and the expert gets +7/8. Unaffected groups keep
+their original advantages. This method requires G≥2 and uses the success
+threshold only; `hpt_switch_gate` does not affect it.
+
+Its KIM defaults use standard-deviation normalization, verl's vanilla GRPO
+objective (including asymmetric/dual clipping) on online rows, framework loss
+aggregation, and no reference-policy KL. Set
+`algorithm.norm_adv_by_std_in_grpo=False` for unstandardized advantages.
+
 The defaults follow the reference scripts: unstandardized group advantages,
 unclipped online gradients, and no reference-policy KL. Set
 `+actor_rollout_ref.actor.policy_loss.hybrid_remove_clip=false` to enable PPO
@@ -298,10 +316,44 @@ an assistant `target` message. Missing/overlong traces raise an error; increase
 supervised even when EOS and PAD share an ID. These methods currently support
 text-only training and require `algorithm.adv_estimator=grpo`.
 
+Training metrics are written through the normal verl loggers (TensorBoard,
+SwanLab, console and metrics JSONL). For LUFFY, HPT and GRPO-LUFFY:
+
+| Metric | Meaning |
+|--------|---------|
+| `actor/grpo_loss` | Online RL contribution to the policy loss |
+| `actor/sft_loss` | HPT expert SFT contribution, including `hpt_sft_coef` |
+| `actor/luffy_loss` | LUFFY/GRPO-LUFFY expert off-policy RL contribution |
+| `actor/pg_loss` | Total policy loss; equals the sum of the three contributions |
+
+These are signed objective values with the same normalization and
+micro-batch/optimizer-step accumulation as `actor/pg_loss`. An absent branch
+logs zero. They are contributions to the actual training objective, rather
+than losses normalized separately over each branch; centered GRPO losses can
+be close to zero even when their gradients are nonzero.
+
+All methods using the standard PPO trainer also log original rollout metrics:
+
+| Metric | Meaning |
+|--------|---------|
+| `rollout/on_policy_reward/{mean,max,min}` | Verifier reward per real sampled response, before KL shaping or expert mixing |
+| `rollout/on_policy_success_rate` | Fraction with reward above `hybrid_success_threshold` (default 0.5) |
+| `rollout/on_policy_sample_count` | Number of original sampled responses |
+| `rollout/on_policy_group_count` | Number of original query groups |
+| `rollout/all_correct_group_count` | Groups whose original responses all succeed |
+| `rollout/all_wrong_group_count` | Groups whose original responses all fail |
+| `rollout/mixed_group_count` | Groups with both successful and failed responses |
+
+The three group counts sum to the total group count. These are global counts
+per training step, grouped by uid; they include all real rollouts (including
+failed/aborted responses) and exclude expert traces and padding. Statistics
+are captured before rejection sampling, filtering or HPT/GRPO-LUFFY replacement,
+so they remain comparable across algorithms.
+
 Run CPU regression checks in an environment with the project dependencies:
 
 ```bash
-PYTHONPATH=third_party/verl:. python -m pytest -q tests/test_hybrid.py
+PYTHONPATH=third_party/verl:. python -m pytest -q tests/test_hybrid.py tests/test_training_metrics.py
 ```
 
 ## Results

@@ -16,12 +16,12 @@ from verl.workers.config import FSDPActorConfig, PolicyLossConfig
 
 
 def actor_config(method):
-    return OmegaConf.create(dict(policy_loss=dict(loss_mode=method), clip_ratio=0.2,
+    return OmegaConf.create(dict(policy_loss=dict(loss_mode=method), clip_ratio=0.2, clip_ratio_low=0.2, clip_ratio_high=0.2,
                                  global_batch_info={}, use_kl_loss=False,
                                  kl_loss_coef=0, ppo_mini_batch_size=1))
 
 
-@pytest.mark.parametrize('method', ['luffy', 'hpt'])
+@pytest.mark.parametrize('method', ['luffy', 'hpt', 'grpo_luffy'])
 @pytest.mark.parametrize('expert', [False, True])
 def test_objective_and_gradient(method, expert):
     cfg = actor_config(method)
@@ -43,7 +43,7 @@ def test_objective_and_gradient(method, expert):
     torch.testing.assert_close(actual_grad, expected_grad)
 
 
-@pytest.mark.parametrize('method', ['luffy', 'hpt'])
+@pytest.mark.parametrize('method', ['luffy', 'hpt', 'grpo_luffy'])
 def test_padding_only_microbatch(method):
     lp = torch.tensor([[-1000., -2.]], requires_grad=True)
     loss, _ = hybrid_policy_loss(lp.detach(), lp, torch.zeros_like(lp),
@@ -128,7 +128,7 @@ def test_invalid_expert_is_rejected():
         _expert_tokens(Tokenizer(), 'proof', 2)
 
 
-@pytest.mark.parametrize('method', ['luffy', 'hpt'])
+@pytest.mark.parametrize('method', ['luffy', 'hpt', 'grpo_luffy'])
 def test_reference_normalization(method):
     cfg = actor_config(method)
     cfg.policy_loss.hybrid_loss_normalization = 'reference'
@@ -165,7 +165,7 @@ def test_training_config_instantiation(config_path):
         f'actor_rollout_ref.rollout.n={recipe.group_size}',
         f'data.train_batch_size={recipe.per_device_batch_size * (8 // recipe.vllm_tensor_parallel_size)}',
         'algorithm.adv_estimator=grpo',
-        'algorithm.norm_adv_by_std_in_grpo=False',
+        f'algorithm.norm_adv_by_std_in_grpo={recipe.get("norm_adv_by_std_in_grpo", False)}',
         'algorithm.use_kl_in_reward=False',
     ]
     overrides.extend(f'+actor_rollout_ref.actor.policy_loss.{key}={value}'
@@ -179,3 +179,84 @@ def test_training_config_instantiation(config_path):
     for key, value in hybrid_params.items():
         assert actor.policy_loss[key] == value
     validate_config(config, use_reference_policy=False, use_critic=False)
+
+
+def grpo_luffy_trainer(use_std=False):
+    return SimpleNamespace(config=OmegaConf.create(dict(
+        algorithm=dict(adv_estimator='grpo', use_kl_in_reward=False,
+                       norm_adv_by_std_in_grpo=use_std),
+        actor_rollout_ref=dict(actor=OmegaConf.to_container(actor_config('grpo_luffy')),
+                              rollout=dict(n=2)))), tokenizer=Tokenizer())
+
+
+@pytest.mark.parametrize('use_std', [False, True])
+@pytest.mark.parametrize('interleaved', [False, True])
+def test_grpo_luffy_replaces_one_failed_row(use_std, interleaved):
+    batch = make_batch()
+    if interleaved:
+        batch = batch.select_idxs([0, 2, 1, 3])
+    original = batch.batch.clone()
+    trainer = grpo_luffy_trainer(use_std)
+    # GRPO-LUFFY must use all-wrong gating regardless of the HPT gate.
+    trainer.config.actor_rollout_ref.actor.policy_loss.hpt_switch_gate = 8
+    result = _prepare_actor_update_batch(trainer, batch)
+    assert len(result) == len(batch)
+    failed = torch.tensor(result.non_tensor_batch['uid'] == 'failed')
+    solved = ~failed
+    expert = result.batch['expert_mask']
+    assert failed.sum() == 2  # G-1 online + one expert, not G+1
+    assert expert.sum() == 1
+    assert not expert[solved].any()
+    expected = .5 / (torch.tensor([0., 1.]).std() + 1e-6) if use_std else .5
+    torch.testing.assert_close(result.batch['advantages'][expert, 0], torch.tensor([expected]))
+    torch.testing.assert_close(result.batch['advantages'][failed & ~expert, 0], torch.tensor([-expected]))
+    original_solved = torch.tensor(batch.non_tensor_batch['uid'] == 'solved')
+    torch.testing.assert_close(result.batch['advantages'][solved], batch.batch['advantages'][original_solved])
+    for key in original.keys():
+        torch.testing.assert_close(batch.batch[key], original[key])
+
+
+@pytest.mark.parametrize('all_wrong', [False, True])
+def test_grpo_luffy_single_branch_batches(all_wrong):
+    batch = make_batch()
+    if all_wrong:
+        batch.batch['token_level_scores'].zero_()
+    else:
+        # Neither group needs an expert. Missing traces must be allowed here.
+        batch.batch['token_level_scores'][0, 0] = 1
+        batch.non_tensor_batch.pop('extra_info')
+    result = _prepare_actor_update_batch(grpo_luffy_trainer(), batch)
+    assert len(result) == len(batch)
+    assert result.batch['expert_mask'].sum() == (2 if all_wrong else 0)
+    if not all_wrong:
+        for key in ('responses', 'old_log_probs', 'advantages'):
+            torch.testing.assert_close(result.batch[key], batch.batch[key])
+
+
+def test_grpo_luffy_group_of_eight():
+    batch = make_batch().repeat(repeat_times=4, interleave=False)
+    result = _prepare_actor_update_batch(grpo_luffy_trainer(), batch)
+    failed = torch.tensor(result.non_tensor_batch['uid'] == 'failed')
+    expert = result.batch['expert_mask']
+    assert len(result) == 16
+    assert (failed & ~expert).sum() == 7
+    torch.testing.assert_close(result.batch['advantages'][expert, 0], torch.tensor([7/8]))
+    torch.testing.assert_close(result.batch['advantages'][failed & ~expert, 0], torch.full((7,), -1/8))
+
+
+def test_grpo_luffy_online_loss_matches_vanilla_grpo():
+    config = actor_config('grpo_luffy')
+    config.clip_ratio_low, config.clip_ratio_high = .1, .3
+    config.clip_ratio_c = 3.
+    lp = torch.tensor([[-1., -3., -4.], [-2., -1., -6.]], requires_grad=True)
+    old = torch.tensor([[-2., -2., -2.], [-1., -2., -3.]])
+    adv = torch.tensor([[1., -1., .5], [-1., 1., -.5]])
+    mask = torch.tensor([[1., 1., 0.], [1., 1., 1.]])
+    kwargs = dict(old_log_prob=old, log_prob=lp, advantages=adv, response_mask=mask,
+                  config=config, rollout_is_weights=torch.full_like(lp, .7))
+    actual, _ = get_policy_loss_fn('grpo_luffy')(**kwargs, expert_mask=torch.zeros(2, dtype=torch.bool))
+    expected, _ = get_policy_loss_fn('vanilla')(**kwargs)
+    torch.testing.assert_close(actual, expected)
+    actual_grad, = torch.autograd.grad(actual, lp, retain_graph=True)
+    expected_grad, = torch.autograd.grad(expected, lp)
+    torch.testing.assert_close(actual_grad, expected_grad)

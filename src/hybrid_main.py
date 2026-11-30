@@ -1,4 +1,4 @@
-"""LUFFY / HPT entry point using RLCSD's verl rollout and dataset plumbing."""
+"""LUFFY / HPT / GRPO-LUFFY entry point using RLCSD's verl rollout and dataset plumbing."""
 import math
 
 import torch
@@ -22,7 +22,7 @@ def _pad_batch(batch, divisor):
 
 def _expert_tokens(tokenizer, solution, response_width):
     if not solution.strip():
-        raise ValueError("LUFFY/HPT require extra_info.solution or an assistant target trace")
+        raise ValueError("LUFFY/HPT/GRPO-LUFFY require extra_info.solution or an assistant target trace")
     ids = tokenizer.encode(solution, add_special_tokens=False)
     eos = tokenizer.eos_token_id
     if eos is not None and (not ids or ids[-1] != eos):
@@ -37,18 +37,18 @@ def _expert_tokens(tokenizer, solution, response_width):
 
 def _prepare_actor_update_batch(self, batch):
     method = sd._cfg_get(self, "loss_mode", "vanilla")
-    if method not in {"luffy", "hpt"}:
+    if method not in {"luffy", "hpt", "grpo_luffy"}:
         return sd._prepare_actor_update_batch(self, batch)
     if self.config.algorithm.adv_estimator != "grpo":
-        raise ValueError("LUFFY/HPT require algorithm.adv_estimator=grpo")
+        raise ValueError("LUFFY/HPT/GRPO-LUFFY require algorithm.adv_estimator=grpo")
     if self.config.algorithm.use_kl_in_reward:
-        raise ValueError("LUFFY/HPT require verifier rewards without reward KL")
+        raise ValueError("LUFFY/HPT/GRPO-LUFFY require verifier rewards without reward KL")
     if self.config.actor_rollout_ref.actor.use_kl_loss:
-        raise ValueError("LUFFY/HPT require actor.use_kl_loss=False")
+        raise ValueError("LUFFY/HPT/GRPO-LUFFY require actor.use_kl_loss=False")
     if self.config.actor_rollout_ref.actor.kl_loss_coef != 0:
-        raise ValueError("LUFFY/HPT require kl_loss_coef=0")
+        raise ValueError("LUFFY/HPT/GRPO-LUFFY require kl_loss_coef=0")
     if "multi_modal_inputs" in batch.non_tensor_batch and any(batch.non_tensor_batch["multi_modal_inputs"]):
-        raise ValueError("LUFFY/HPT currently support text-only expert trajectories")
+        raise ValueError("LUFFY/HPT/GRPO-LUFFY currently support text-only expert trajectories")
 
     uids = batch.non_tensor_batch["uid"]
     scores = batch.batch["token_level_scores"].sum(-1)
@@ -57,12 +57,23 @@ def _prepare_actor_update_batch(self, batch):
     if gate < 0:
         raise ValueError("hpt_switch_gate must be nonnegative")
     keep, expert_sources = [], []
+    replaced_uids = set()
     groups = group_rows(uids)
     for rows in groups:
         successes = int((scores[rows] > threshold).sum().item())
         if method == "luffy":
             keep.extend(rows)
             expert_sources.append(rows[0])
+        elif method == "grpo_luffy":
+            if len(rows) < 2:
+                raise ValueError("grpo_luffy requires at least two online trajectories per group")
+            if successes == 0:
+                # Replace one failed row, keeping the effective group size G.
+                keep.extend(rows[1:])
+                expert_sources.append(rows[0])
+                replaced_uids.add(uids[rows[0]])
+            else:
+                keep.extend(rows)
         elif successes <= gate:
             expert_sources.append(rows[0])
         else:
@@ -100,11 +111,19 @@ def _prepare_actor_update_batch(self, batch):
         parts.append(expert)
     actor_batch = DataProto.concat(parts)
     actor_batch.meta_info = dict(batch.meta_info)
-    if method == "luffy":
+    if method in {"luffy", "grpo_luffy"}:
         mixed_scores = torch.cat([scores[keep], torch.ones(len(expert_sources), device=scores.device)])
-        actor_batch.batch["advantages"] = joint_luffy_advantages(
+        mixed_advantages = joint_luffy_advantages(
             mixed_scores, actor_batch.batch["response_mask"], actor_batch.non_tensor_batch["uid"],
-            use_std=self.config.algorithm.get("norm_adv_by_std_in_grpo", False))
+            use_std=self.config.algorithm.get("norm_adv_by_std_in_grpo", method == "grpo_luffy"))
+        if method == "grpo_luffy":
+            replaced = torch.tensor(
+                [uid in replaced_uids for uid in actor_batch.non_tensor_batch["uid"]],
+                device=scores.device, dtype=torch.bool)
+            # Preserve the original GRPO advantages for every unaffected query.
+            actor_batch.batch["advantages"][replaced] = mixed_advantages[replaced]
+        else:
+            actor_batch.batch["advantages"] = mixed_advantages
     self._hybrid_step_metrics = {
         "hybrid/expert_rows": float(len(expert_sources)),
         "hybrid/online_rows": float(len(keep)),

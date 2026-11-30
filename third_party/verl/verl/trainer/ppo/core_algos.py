@@ -3240,3 +3240,9 @@ def compute_policy_loss_luffy(*args, **kwargs):
 def compute_policy_loss_hpt(*args, **kwargs):
     from src.hybrid_algos import hybrid_policy_loss
     return hybrid_policy_loss(*args, method="hpt", **kwargs)
+
+
+@register_policy_loss("grpo_luffy")
+def compute_policy_loss_grpo_luffy(*args, **kwargs):
+    from src.hybrid_algos import hybrid_policy_loss
+    return hybrid_policy_loss(*args, method="grpo_luffy", **kwargs)

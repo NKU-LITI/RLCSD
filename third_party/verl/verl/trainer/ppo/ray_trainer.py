@@ -45,6 +45,7 @@ from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
+    compute_on_policy_rollout_metrics,
     compute_throughout_metrics,
     compute_timing_metrics,
     compute_variance_proxy_metrics,
@@ -1737,6 +1738,14 @@ class RayPPOTrainer:
                         # we combine with rule-based rm
                         reward_extra_infos_dict: dict[str, list]
                         batch.batch["token_level_scores"] = reward_tensor
+                        # Capture the real rollout population before KL shaping,
+                        # rejection sampling, expert replacement, or zero-loss padding.
+                        metrics.update(compute_on_policy_rollout_metrics(
+                            reward_tensor,
+                            batch.non_tensor_batch["uid"],
+                            success_threshold=self.config.actor_rollout_ref.actor.policy_loss.get(
+                                "hybrid_success_threshold", 0.5),
+                        ))
 
                         if reward_extra_infos_dict:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
