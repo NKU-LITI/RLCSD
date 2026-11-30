@@ -92,6 +92,8 @@ Each YAML config selects a method via the `method:` key. Implementations live in
 
 | Key          | Method                                                                                   | Reference                                                                  |
 |--------------|------------------------------------------------------------------------------------------|----------------------------------------------------------------------------|
+| `luffy`      | Mixed online/expert policy gradients with joint group advantages and `p/(p+0.1)` expert probability shaping. | Unify-Post-Training `exp_scripts/train_luffy.sh` |
+| `hpt`        | Switch between online GRPO and expert SFT according to per-query rollout success. | Unify-Post-Training `exp_scripts/train.sh` |
 | `grpo`       | Group Relative Policy Optimization — verifier-only RLVR baseline.                        | Shao et al., 2024 — [arXiv:2402.03300](https://arxiv.org/abs/2402.03300)   |
 | `opsd`       | On-policy self-distillation with dense forward-KL distillation and per-token KL clipping. | Zhao et al., 2026 — [arXiv:2601.18734](https://arxiv.org/abs/2601.18734) |
 | `sdpo`       | Dense distillation using Jensen–Shannon divergence (mode-balancing variant of OPSD).     | Hübotter et al., 2026 — [arXiv:2601.20802](https://arxiv.org/abs/2601.20802) |
@@ -212,12 +214,95 @@ Common environment overrides:
 - `HF_ENDPOINT` — e.g. `https://hf-mirror.com` for a HuggingFace mirror
 - `CUDA_HOME` — defaults to `/usr/local/cuda-12.6`
 
+### KIM platform training
+
+The KIM launchers use Qwen2.5-Math-7B, OpenR1 and eight GPUs, matching the
+existing `scripts/run_kim/opsd.sh` and `rlsd.sh` environment conventions:
+
+```bash
+bash scripts/run_kim/luffy.sh
+bash scripts/run_kim/hpt.sh
+bash scripts/run_kim/grpo.sh
+```
+
+By default the scripts resolve `launcher-0` from
+`/etc/kml/ssh_configmap/pod_list` and forward through the platform SSH config
+when needed. Set `TARGET_HOST=localhost` to run on the current node, or set
+`TARGET_HOST=<host-or-IP>` / `TARGET_ROLE=<role>` to choose a node. Without a
+platform pod list they run locally.
+
+Defaults are resolved relative to the repository's parent directory:
+`miniconda3/envs/rlcsd/bin/python`, `llm/Qwen2.5-Math-7B`, and
+`FadePO/data/openr1.1024.8192.hard.parquet`. Validation uses AIME24, AMC23 and
+MATH-500 under `FadePO/data`. Override paths and run settings with environment
+variables, and append Hydra overrides as arguments:
+
+```bash
+TARGET_HOST=localhost CONDA_ENV=rlcsd \
+  MODEL_PATH=/path/to/Qwen2.5-Math-7B DATA_DIR=/path/to/data \
+  bash scripts/run_kim/hpt.sh trainer.total_training_steps=500
+```
+
+`RLCSD_ROOT`, `CONDA_HOME`, `PYTHON_BIN`, `TRAIN_FILE`, `TEST_FILE`,
+`CUDA_VISIBLE_DEVICES`, `N_GPUS_PER_NODE`, `LR`, `EXP_NAME` and `OUTPUT_DIR`
+are also supported and forwarded to remote launches. Run-specific outputs
+are timestamped beneath `checkpoints/<experiment>/`. The corresponding YAML
+files live in `configs/run_kim/`. LUFFY/HPT require trusted expert traces as
+described below; GRPO uses the existing clipped, standardized GRPO baseline.
+
 ### Training logic updates
 
 The Math/Logic training updates use GT CoT by default for RLCSD. Self-rollout
 remains an opt-in implementation capability, without dedicated RLCSD self-rollout
 YAML configurations or launch scripts. Environment integrations and cluster
 operations are excluded.
+
+### LUFFY and HPT
+
+```bash
+bash scripts/math_deepmath/run_qwen3_4b_luffy.sh
+bash scripts/math_deepmath/run_qwen3_4b_hpt.sh
+bash scripts/logic_kk/run_qwen3_4b_hpt.sh
+```
+
+Both methods have configs and launchers for all four models and both tasks.
+They reuse the same online rollout budget, verifier, validation and checkpoint
+pipeline as GRPO. `src/hybrid_main.py` builds the actor batch after scoring;
+`src/hybrid_algos.py` implements the objectives. No privileged teacher forward
+is required. Training/validation reward metrics continue to describe real
+online rollouts; `hybrid/*` metrics report the actor's expert/online mix.
+
+- **LUFFY:** retain all G online responses and add one dataset expert per query.
+  Compute joint advantages over the G+1 rewards (expert reward is assumed to
+  be 1). Online rows use the policy ratio; expert rows use the differentiable
+  surrogate `-A * p/(p+luffy_mu)`, with `luffy_mu=0.1`.
+- **HPT:** when the number of online rewards above
+  `hybrid_success_threshold=0.5` is at most `hpt_switch_gate=0`, replace that
+  query's online trajectories with one expert SFT trajectory. Otherwise keep
+  its online GRPO trajectories. `hpt_sft_coef=1.0` scales expert SFT.
+
+The defaults follow the reference scripts: unstandardized group advantages,
+unclipped online gradients, and no reference-policy KL. Set
+`+actor_rollout_ref.actor.policy_loss.hybrid_remove_clip=false` to enable PPO
+clipping. Shipped configs use `hybrid_loss_normalization=reference`, i.e.
+`sum(loss)/response_width`, matching `loss_remove_token_mean=True` in the
+reference scripts. Set this option to `framework` to use verl's
+`actor_rollout_ref.actor.loss_agg_mode` instead. Distributed gradient
+accumulation, optimizer scheduling and rollout settings follow RLCSD;
+these launchers do not reproduce the reference experiments' full recipe.
+Zero-loss replicas complete distributed mini-batches.
+
+Experts must be trusted, complete text traces in `extra_info.solution`, or in
+an assistant `target` message. Missing/overlong traces raise an error; increase
+`max_completion_length` or filter the dataset in advance. EOS tokens remain
+supervised even when EOS and PAD share an ID. These methods currently support
+text-only training and require `algorithm.adv_estimator=grpo`.
+
+Run CPU regression checks in an environment with the project dependencies:
+
+```bash
+PYTHONPATH=third_party/verl:. python -m pytest -q tests/test_hybrid.py
+```
 
 ## Results
 

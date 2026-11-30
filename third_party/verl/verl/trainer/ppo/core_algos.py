@@ -3228,3 +3228,15 @@ def compute_policy_loss_srpo(old_log_prob, log_prob, advantages, response_mask,
         "distill_full_logit": float(full_logit_distill)}
     metrics.update(_sd_teacher_metrics(teacher_lp, log_prob, response_mask, teacher_ent))
     return loss, metrics
+
+
+@register_policy_loss("luffy")
+def compute_policy_loss_luffy(*args, **kwargs):
+    from src.hybrid_algos import hybrid_policy_loss
+    return hybrid_policy_loss(*args, method="luffy", **kwargs)
+
+
+@register_policy_loss("hpt")
+def compute_policy_loss_hpt(*args, **kwargs):
+    from src.hybrid_algos import hybrid_policy_loss
+    return hybrid_policy_loss(*args, method="hpt", **kwargs)

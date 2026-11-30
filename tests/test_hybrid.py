@@ -1,0 +1,136 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from src.hybrid_algos import hybrid_policy_loss, joint_luffy_advantages
+from src.hybrid_main import _expert_tokens, _prepare_actor_update_batch
+from verl.protocol import DataProto
+from verl.trainer.ppo.core_algos import get_policy_loss_fn
+
+
+def actor_config(method):
+    return OmegaConf.create(dict(policy_loss=dict(loss_mode=method), clip_ratio=0.2,
+                                 global_batch_info={}, use_kl_loss=False,
+                                 kl_loss_coef=0, ppo_mini_batch_size=1))
+
+
+@pytest.mark.parametrize('method', ['luffy', 'hpt'])
+@pytest.mark.parametrize('expert', [False, True])
+def test_objective_and_gradient(method, expert):
+    cfg = actor_config(method)
+    lp = torch.tensor([[-2.0, -3.0]], requires_grad=True)
+    old = lp.detach().clone()
+    adv = torch.tensor([[0.75, -0.25]])
+    loss, _ = get_policy_loss_fn(method)(old_log_prob=old, log_prob=lp,
+        advantages=adv, response_mask=torch.ones_like(lp), expert_mask=torch.tensor([expert]), config=cfg)
+    if expert and method == 'hpt':
+        expected = -lp.mean()
+    elif expert:
+        p = lp.exp()
+        expected = (-adv * p / (p + 0.1)).mean()
+    else:
+        expected = (-adv * (lp-old).exp()).mean()
+    torch.testing.assert_close(loss, expected)
+    actual_grad, = torch.autograd.grad(loss, lp, retain_graph=True)
+    expected_grad, = torch.autograd.grad(expected, lp)
+    torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.parametrize('method', ['luffy', 'hpt'])
+def test_padding_only_microbatch(method):
+    lp = torch.tensor([[-1000., -2.]], requires_grad=True)
+    loss, _ = hybrid_policy_loss(lp.detach(), lp, torch.zeros_like(lp),
+        torch.zeros_like(lp), torch.tensor([True]), method, actor_config(method))
+    loss.backward()
+    assert loss.item() == 0
+    assert torch.isfinite(lp.grad).all()
+    assert not lp.grad.any()
+
+
+def test_joint_advantages():
+    scores = torch.tensor([0., 0., 1., 1., 0., 1.])
+    mask = torch.ones(6, 2)
+    adv = joint_luffy_advantages(scores, mask, ['a', 'a', 'a', 'b', 'b', 'b'])
+    torch.testing.assert_close(adv[:, 0], torch.tensor([-1/3, -1/3, 2/3, 1/3, -2/3, 1/3]))
+
+
+class Tokenizer:
+    pad_token_id = 0
+    eos_token_id = 0  # attention must preserve EOS even when EOS == PAD
+
+    def encode(self, text, add_special_tokens=False):
+        return [7, 8] if text else []
+
+
+def make_batch():
+    responses = torch.tensor([[3, 0, 0, 0]] * 4)
+    prompts = torch.tensor([[0, 5, 6]] * 4)
+    mask = torch.tensor([[0, 1, 1, 1, 1, 0, 0]] * 4)
+    return DataProto.from_dict(tensors=dict(prompts=prompts, responses=responses,
+        input_ids=torch.cat([prompts, responses], -1), attention_mask=mask,
+        position_ids=(mask.cumsum(-1)-1).clamp_min(0), response_mask=mask[:, -4:].clone(),
+        old_log_probs=torch.full((4, 4), -1.), advantages=torch.tensor([[0.]*4,[0.]*4,[.5]*4,[-.5]*4]),
+        token_level_scores=torch.tensor([[0.]*4,[0.]*4,[1.,0.,0.,0.],[0.]*4])),
+        non_tensors=dict(uid=np.array(['failed','failed','solved','solved'], dtype=object),
+            extra_info=np.array([{'solution':'proof', 'problem':'question'}]*4, dtype=object)))
+
+
+@pytest.mark.parametrize('method', ['hpt', 'luffy'])
+def test_mixed_actor_batch(method):
+    batch = make_batch()
+    original = batch.batch.clone()
+    trainer = SimpleNamespace(config=OmegaConf.create(dict(
+        algorithm=dict(adv_estimator='grpo', use_kl_in_reward=False, norm_adv_by_std_in_grpo=False),
+        actor_rollout_ref=dict(actor=OmegaConf.to_container(actor_config(method)), rollout=dict(n=2)))),
+        tokenizer=Tokenizer())
+    result = _prepare_actor_update_batch(trainer, batch)
+    active = result.batch['response_mask'].sum(-1) > 0
+    experts = result.batch['expert_mask'] & active
+    assert experts.sum().item() == (1 if method == 'hpt' else 2)
+    assert active.sum().item() == (3 if method == 'hpt' else 6)
+    assert len(result) % 2 == 0
+    assert result.batch['response_mask'][experts, 2].all()  # EOS == PAD remains active
+    assert result.batch['attention_mask'][experts, -2].all()
+    if method == 'hpt':
+        assert set(result.non_tensor_batch['uid'][active & ~experts]) == {'solved'}
+    else:
+        failed = np.flatnonzero(result.non_tensor_batch['uid'] == 'failed')
+        torch.testing.assert_close(result.batch['advantages'][failed, 0], torch.tensor([-1/3,-1/3,2/3]))
+    for key in original.keys():
+        torch.testing.assert_close(batch.batch[key], original[key])
+
+
+@pytest.mark.parametrize('scores', [[0.,0.,0.,0.], [1.,0.,1.,0.]])
+def test_hpt_single_branch_batches(scores):
+    batch = make_batch()
+    batch.batch['token_level_scores'].zero_()
+    batch.batch['token_level_scores'][:, 0] = torch.tensor(scores)
+    trainer = SimpleNamespace(config=OmegaConf.create(dict(
+        algorithm=dict(adv_estimator='grpo', use_kl_in_reward=False),
+        actor_rollout_ref=dict(actor=OmegaConf.to_container(actor_config('hpt')), rollout=dict(n=2)))),
+        tokenizer=Tokenizer())
+    result = _prepare_actor_update_batch(trainer, batch)
+    active = result.batch['response_mask'].sum(-1) > 0
+    assert result.batch['expert_mask'][active].all() if not any(scores) else not result.batch['expert_mask'][active].any()
+
+
+def test_invalid_expert_is_rejected():
+    with pytest.raises(ValueError, match='require'):
+        _expert_tokens(Tokenizer(), '', 4)
+    with pytest.raises(ValueError, match='exceeding'):
+        _expert_tokens(Tokenizer(), 'proof', 2)
+
+
+@pytest.mark.parametrize('method', ['luffy', 'hpt'])
+def test_reference_normalization(method):
+    cfg = actor_config(method)
+    cfg.policy_loss.hybrid_loss_normalization = 'reference'
+    lp = torch.full((3, 4), -2., requires_grad=True)
+    mask = torch.ones_like(lp)
+    loss, _ = hybrid_policy_loss(lp.detach(), lp, mask, mask,
+        torch.ones(3, dtype=torch.bool), method, cfg)
+    expected = -lp.sum()/4 if method == 'hpt' else -(lp.exp()/(lp.exp()+0.1)).sum()/4
+    torch.testing.assert_close(loss, expected)

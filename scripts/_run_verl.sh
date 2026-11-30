@@ -146,10 +146,10 @@ USE_LORA_LOWER=$(echo "$USE_LORA" | tr '[:upper:]' '[:lower:]')
 USE_CUSTOM_REWARD_FUNCTION_LOWER=$(echo "$USE_CUSTOM_REWARD_FUNCTION" | tr '[:upper:]' '[:lower:]')
 
 case "$METHOD" in
-    grpo|opd|opsd|opsd_ectr|sdpo|rlsd|rlsd_ectr|srpo|rlcsd)
+    grpo|opd|opsd|opsd_ectr|sdpo|rlsd|rlsd_ectr|srpo|rlcsd|luffy|hpt)
         ;;
     *)
-        echo "Invalid method '${METHOD}' in ${CONFIG}. Allowed values: grpo, opd, opsd, opsd_ectr, sdpo, rlsd, rlsd_ectr, srpo, rlcsd" >&2
+        echo "Invalid method '${METHOD}' in ${CONFIG}. Allowed values: grpo, opd, opsd, opsd_ectr, sdpo, rlsd, rlsd_ectr, srpo, rlcsd, luffy, hpt" >&2
         exit 1
         ;;
 esac
@@ -510,6 +510,7 @@ for key in beta jsd_token_clip teacher_mode \
            rlcsd_residual_clip_low rlcsd_residual_clip_high rlcsd_k_max \
            opsd_ectr_alpha opsd_ectr_log_w_floor opsd_ectr_cw_tau \
            rlsd_ectr_lam \
+           hybrid_loss_normalization luffy_mu hpt_switch_gate hpt_sft_coef hybrid_success_threshold hybrid_remove_clip \
            srpo_beta srpo_correctness_threshold; do
     val=$(Y $key "")
     [ -n "$val" ] && [ "$val" != "None" ] && ALGO="$ALGO +actor_rollout_ref.actor.policy_loss.${key}=${val}"
@@ -575,6 +576,7 @@ fi
 MAIN=src.self_distill_main
 case "$METHOD" in
     grpo|opd) MAIN=verl.trainer.main_ppo ;;
+    luffy|hpt) MAIN=src.hybrid_main ;;
 esac
 
 WORKER_IMPL=$(Y use_legacy_worker_impl "")
@@ -587,6 +589,7 @@ fi
 
 python3 -m $MAIN \
     algorithm.adv_estimator=grpo \
+    algorithm.norm_adv_by_std_in_grpo=$(Y norm_adv_by_std_in_grpo true) \
     algorithm.use_kl_in_reward=False \
     "${RESUME_ARGS[@]}" \
     trainer.val_before_train=${VAL_BEFORE} \
@@ -628,8 +631,8 @@ python3 -m $MAIN \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
     actor_rollout_ref.actor.use_dynamic_bsz=True \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${ACTOR_MAX_TOKEN_LEN} \
-    actor_rollout_ref.actor.use_kl_loss=True \
-    actor_rollout_ref.actor.kl_loss_coef=$(if [ -n "$KL_LOSS_COEF" ] && [ "$KL_LOSS_COEF" != "None" ]; then echo "$KL_LOSS_COEF"; else case "$METHOD" in rlsd|sdpo|srpo|opsd|opd) echo "0";; *) echo "0.001";; esac; fi) \
+    actor_rollout_ref.actor.use_kl_loss=$(case "$METHOD" in luffy|hpt) echo "False";; *) echo "True";; esac) \
+    actor_rollout_ref.actor.kl_loss_coef=$(if [ -n "$KL_LOSS_COEF" ] && [ "$KL_LOSS_COEF" != "None" ]; then echo "$KL_LOSS_COEF"; else case "$METHOD" in rlsd|sdpo|srpo|opsd|opd|luffy|hpt) echo "0";; *) echo "0.001";; esac; fi) \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=0 \
     actor_rollout_ref.actor.strategy=fsdp2 \

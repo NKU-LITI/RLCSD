@@ -1143,6 +1143,8 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("teacher_log_probs")
         if "teacher_entropy" in data.batch.keys():
             select_keys.append("teacher_entropy")
+        if loss_mode in ("luffy", "hpt"):
+            select_keys.append("expert_mask")
         if loss_mode == "srpo":
             if "token_level_scores" not in data.batch.keys():
                 raise ValueError("srpo requires token_level_scores for correctness routing")
@@ -1532,6 +1534,8 @@ class DataParallelPPOActor(BasePPOActor):
                     if loss_mode == "srpo":
                         loss_kwargs["rollout_scores"] = model_inputs["token_level_scores"]
                         loss_kwargs["teacher_available"] = model_inputs.get("teacher_available")
+                    if loss_mode in ("luffy", "hpt"):
+                        loss_kwargs["expert_mask"] = model_inputs["expert_mask"]
                     pg_loss, pg_metrics = policy_loss_fn(**loss_kwargs)
                     micro_batch_metrics.update(pg_metrics)
 
@@ -1550,7 +1554,10 @@ class DataParallelPPOActor(BasePPOActor):
 
                     policy_loss = pg_loss
                     if calculate_entropy and entropy is not None:
-                        entropy_agg = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        entropy_agg = (
+                            entropy.sum() * 0.0 if loss_mode in ("luffy", "hpt") and not response_mask.any()
+                            else agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        )
                         micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item()
                         if entropy_coeff != 0:
                             policy_loss -= entropy_agg * entropy_coeff
