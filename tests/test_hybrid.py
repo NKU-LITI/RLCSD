@@ -1,14 +1,18 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from hydra import compose, initialize_config_dir
 
 from src.hybrid_algos import hybrid_policy_loss, joint_luffy_advantages
 from src.hybrid_main import _expert_tokens, _prepare_actor_update_batch
 from verl.protocol import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
+from verl.utils.config import omega_conf_to_dataclass, validate_config
+from verl.workers.config import FSDPActorConfig, PolicyLossConfig
 
 
 def actor_config(method):
@@ -134,3 +138,44 @@ def test_reference_normalization(method):
         torch.ones(3, dtype=torch.bool), method, cfg)
     expected = -lp.sum()/4 if method == 'hpt' else -(lp.exp()/(lp.exp()+0.1)).sum()/4
     torch.testing.assert_close(loss, expected)
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_HYBRID_CONFIGS = sorted(
+    path for path in (_REPO_ROOT / 'configs').glob('*/*.yaml')
+    if path.stem.endswith(('_luffy', '_hpt')) or
+    (path.parent.name == 'run_kim' and path.stem in ('luffy', 'hpt'))
+)
+
+
+@pytest.mark.parametrize('config_path', _HYBRID_CONFIGS,
+                         ids=lambda path: str(path.relative_to(_REPO_ROOT)))
+def test_training_config_instantiation(config_path):
+    """Exercise the conversion/validation that --cfg job does not execute."""
+    recipe = OmegaConf.load(config_path)
+    hybrid_params = {key: value for key, value in recipe.items()
+                     if key.startswith(('hybrid_', 'luffy_', 'hpt_'))}
+    overrides = [
+        'actor_rollout_ref.actor.strategy=fsdp2',
+        'actor_rollout_ref.actor.use_dynamic_bsz=True',
+        'actor_rollout_ref.actor.use_kl_loss=False',
+        'actor_rollout_ref.actor.kl_loss_coef=0.0',
+        f'actor_rollout_ref.actor.policy_loss.loss_mode={recipe.method}',
+        f'actor_rollout_ref.actor.ppo_mini_batch_size={recipe.ppo_mini_batch_size}',
+        f'actor_rollout_ref.rollout.n={recipe.group_size}',
+        f'data.train_batch_size={recipe.per_device_batch_size * (8 // recipe.vllm_tensor_parallel_size)}',
+        'algorithm.adv_estimator=grpo',
+        'algorithm.norm_adv_by_std_in_grpo=False',
+        'algorithm.use_kl_in_reward=False',
+    ]
+    overrides.extend(f'+actor_rollout_ref.actor.policy_loss.{key}={value}'
+                     for key, value in hybrid_params.items())
+    with initialize_config_dir(
+            config_dir=str(_REPO_ROOT / 'third_party/verl/verl/trainer/config'), version_base=None):
+        config = compose(config_name='ppo_trainer', overrides=overrides)
+    actor = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
+    assert isinstance(actor, FSDPActorConfig)
+    assert isinstance(actor.policy_loss, PolicyLossConfig)
+    for key, value in hybrid_params.items():
+        assert actor.policy_loss[key] == value
+    validate_config(config, use_reference_policy=False, use_critic=False)

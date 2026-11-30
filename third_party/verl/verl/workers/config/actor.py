@@ -151,6 +151,15 @@ class PolicyLossConfig(BaseConfig):
     rlcsd_k_max: Optional[int] = None
     srpo_beta: Optional[float] = None
 
+    # LUFFY / HPT: defaults match src.hybrid_algos and src.hybrid_main.
+    # "reference" uses sum(loss)/response_width; "framework" uses loss_agg_mode.
+    hybrid_loss_normalization: str = "framework"
+    hybrid_remove_clip: bool = True
+    hybrid_success_threshold: float = 0.5
+    luffy_mu: float = 0.1
+    hpt_switch_gate: int = 0
+    hpt_sft_coef: float = 1.0
+
 
 @dataclass
 class ActorConfig(BaseConfig):
