@@ -37,6 +37,10 @@ LORA_R=$(Y lora_r 64)
 LORA_ALPHA=$(Y lora_alpha 128)
 LR=$(Y learning_rate 1e-5)
 NUM_EPOCHS=$(Y num_epochs 30)
+TOTAL_TRAINING_STEPS=$(Y total_training_steps "")
+ENTROPY_COEFF=$(Y entropy_coeff 0)
+GLOBAL_MICRO_BS=$(Y ppo_micro_batch_size "")
+OVERRIDE_ROPE_THETA=$(Y override_rope_theta "")
 BS=$(Y per_device_batch_size 4)
 GROUP_SIZE=$(Y group_size 4)
 MAX_GRAD_NORM=$(Y max_grad_norm 1.0)
@@ -500,6 +504,20 @@ fi
 export TENSORBOARD_DIR="${DIR}/tensorboard_log/"
 export VERL_FILE_LOGGER_PATH="${DIR}/metrics.jsonl"
 
+# Reference ppo_micro_batch_size counts prompts globally before multiplying by n.
+MICRO_BS_PER_GPU=4
+if [ -n "$GLOBAL_MICRO_BS" ] && [ "$GLOBAL_MICRO_BS" != "None" ]; then
+    if (( GLOBAL_MICRO_BS * GROUP_SIZE % N_GPUS_PER_NODE != 0 )); then
+        echo "ppo_micro_batch_size * group_size must be divisible by n_gpus_per_node" >&2
+        exit 1
+    fi
+    MICRO_BS_PER_GPU=$((GLOBAL_MICRO_BS * GROUP_SIZE / N_GPUS_PER_NODE))
+fi
+TRAIN_STEP_ARGS=()
+if [ -n "$TOTAL_TRAINING_STEPS" ] && [ "$TOTAL_TRAINING_STEPS" != "None" ]; then
+    TRAIN_STEP_ARGS+=(trainer.total_training_steps=${TOTAL_TRAINING_STEPS})
+fi
+
 # --- Build algorithm-specific overrides from YAML ---
 ALGO=""
 for key in beta jsd_token_clip teacher_mode \
@@ -510,7 +528,7 @@ for key in beta jsd_token_clip teacher_mode \
            rlcsd_residual_clip_low rlcsd_residual_clip_high rlcsd_k_max \
            opsd_ectr_alpha opsd_ectr_log_w_floor opsd_ectr_cw_tau \
            rlsd_ectr_lam \
-           hybrid_loss_normalization luffy_mu hpt_switch_gate hpt_sft_coef hybrid_success_threshold hybrid_remove_clip \
+           hybrid_loss_normalization hybrid_max_grad_norm luffy_mu hpt_switch_gate hpt_sft_coef hybrid_success_threshold hybrid_remove_clip \
            srpo_beta srpo_correctness_threshold; do
     val=$(Y $key "")
     [ -n "$val" ] && [ "$val" != "None" ] && ALGO="$ALGO +actor_rollout_ref.actor.policy_loss.${key}=${val}"
@@ -559,6 +577,9 @@ for key in rollout_is rollout_is_threshold rollout_is_batch_normalize rollout_rs
 done
 
 MODEL_OVERRIDE=""
+if [ -n "$OVERRIDE_ROPE_THETA" ] && [ "$OVERRIDE_ROPE_THETA" != "None" ]; then
+    MODEL_OVERRIDE="$MODEL_OVERRIDE +actor_rollout_ref.model.override_config.rope_theta=${OVERRIDE_ROPE_THETA}"
+fi
 if [ -n "$OVERRIDE_MAX_POSITION_EMBEDDINGS" ] && [ "$OVERRIDE_MAX_POSITION_EMBEDDINGS" != "None" ]; then
     MODEL_OVERRIDE="$MODEL_OVERRIDE +actor_rollout_ref.model.override_config.max_position_embeddings=${OVERRIDE_MAX_POSITION_EMBEDDINGS}"
 fi
@@ -604,6 +625,7 @@ python3 -m $MAIN \
     trainer.save_freq=${SAVE_STEPS} \
     trainer.test_freq=${EVAL_STEPS} \
     trainer.total_epochs=${NUM_EPOCHS} \
+    "${TRAIN_STEP_ARGS[@]}" \
     data.train_files=${TRAIN_FILES} \
     data.val_files=${VAL_FILES} \
     data.train_batch_size=${ROLLOUT_BATCH} \
@@ -628,13 +650,13 @@ python3 -m $MAIN \
     actor_rollout_ref.actor.optim.lr_warmup_steps=${WARMUP} \
     actor_rollout_ref.actor.grad_clip=${MAX_GRAD_NORM} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${PPO_MINI_BS} \
-    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
+    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${MICRO_BS_PER_GPU} \
     actor_rollout_ref.actor.use_dynamic_bsz=True \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${ACTOR_MAX_TOKEN_LEN} \
     actor_rollout_ref.actor.use_kl_loss=$(case "$METHOD" in luffy|hpt|grpo_luffy) echo "False";; *) echo "True";; esac) \
     actor_rollout_ref.actor.kl_loss_coef=$(if [ -n "$KL_LOSS_COEF" ] && [ "$KL_LOSS_COEF" != "None" ]; then echo "$KL_LOSS_COEF"; else case "$METHOD" in rlsd|sdpo|srpo|opsd|opd|luffy|hpt|grpo_luffy) echo "0";; *) echo "0.001";; esac; fi) \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
-    actor_rollout_ref.actor.entropy_coeff=0 \
+    actor_rollout_ref.actor.entropy_coeff=${ENTROPY_COEFF} \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.actor.fsdp_config.model_dtype=bf16 \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \

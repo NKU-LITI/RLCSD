@@ -16,7 +16,7 @@ from verl.workers.config import FSDPActorConfig, PolicyLossConfig
 
 
 def actor_config(method):
-    return OmegaConf.create(dict(policy_loss=dict(loss_mode=method), clip_ratio=0.2, clip_ratio_low=0.2, clip_ratio_high=0.2,
+    return OmegaConf.create(dict(policy_loss=dict(loss_mode=method, hybrid_loss_normalization="framework"), clip_ratio=0.2, clip_ratio_low=0.2, clip_ratio_high=0.2,
                                  global_batch_info={}, use_kl_loss=False,
                                  kl_loss_coef=0, ppo_mini_batch_size=1))
 
@@ -136,7 +136,7 @@ def test_reference_normalization(method):
     mask = torch.ones_like(lp)
     loss, _ = hybrid_policy_loss(lp.detach(), lp, mask, mask,
         torch.ones(3, dtype=torch.bool), method, cfg)
-    expected = -lp.sum()/4 if method == 'hpt' else -(lp.exp()/(lp.exp()+0.1)).sum()/4
+    expected = -lp.mean() if method == 'hpt' else -(lp.exp()/(lp.exp()+0.1)).sum()/4
     torch.testing.assert_close(loss, expected)
 
 

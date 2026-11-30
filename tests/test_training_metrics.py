@@ -21,6 +21,7 @@ def config(method, normalization):
         clip_ratio=.2, clip_ratio_low=.1, clip_ratio_high=.3,
         global_batch_info={}, use_kl_loss=False, ppo_mini_batch_size=4,
         ppo_epochs=1, use_dynamic_bsz=True, entropy_coeff=0.,
+        ppo_micro_batch_size_per_gpu=4, ppo_max_token_len_per_gpu=8,
         calculate_entropy=False, loss_agg_mode='token-mean', use_rollout_log_probs=True))
 
 
@@ -78,7 +79,7 @@ def test_actor_accumulates_components_like_pg_loss(monkeypatch, method, normaliz
     optimizer = torch.optim.SGD(module.parameters(), lr=0.)
     cfg = config(method, normalization)
     actor = SimpleNamespace(config=cfg, actor_module=module, actor_optimizer=optimizer,
-        use_prefix_grouper=False, scaler=None,
+        use_prefix_grouper=False, scaler=None, ulysses_sequence_parallel_size=1,
         _prepare_update_micro_batches=lambda mini, **kwargs: [mini[:1], mini[1:]],
         _forward_micro_batch=lambda inputs, **kwargs: {
             'log_probs': module.weight.view(1, 1).expand_as(inputs['responses'])},
@@ -93,13 +94,18 @@ def test_actor_accumulates_components_like_pg_loss(monkeypatch, method, normaliz
         expert_mask=torch.tensor([False, True, False, True])), meta_info={'temperature': 1.})
     metrics = dp_actor.DataParallelPPOActor.update_policy(actor, data)
     expected = {key: 0. for key in LOSS_KEYS}
-    for start, end in ((0, 1), (1, 4)):
-        tensors = data.batch[start:end]
+    if normalization == 'reference':
+        from src.verl010_batching import prepare_reference_microbatches
+        pieces = prepare_reference_microbatches(data, cfg.ppo_max_token_len_per_gpu)
+    else:
+        pieces = [data[:1], data[1:]]
+    for piece in pieces:
+        tensors = piece.batch
         _, components = hybrid_policy_loss(tensors['old_log_probs'],
             torch.full_like(tensors['old_log_probs'], -2.), tensors['advantages'],
             tensors['response_mask'], tensors['expert_mask'], method, cfg)
         for key in LOSS_KEYS:
-            expected[key] += components[key] * (end-start)/4
+            expected[key] += components[key] * (1. if normalization == 'reference' else len(piece)/4)
     for key in LOSS_KEYS:
         assert metrics[key] == pytest.approx(expected[key])
     assert sum(metrics[key] for key in LOSS_KEYS) == pytest.approx(metrics['actor/pg_loss'], abs=1e-6)

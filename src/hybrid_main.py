@@ -15,6 +15,8 @@ def _pad_batch(batch, divisor):
         tail = batch.select_idxs([i % len(batch) for i in range(count)])
         tail.batch["response_mask"].zero_()
         tail.batch["advantages"].zero_()
+        if "hybrid_padding_mask" in tail.batch:
+            tail.batch["hybrid_padding_mask"].fill_(True)
         batch = DataProto.concat([batch, tail])
     batch.meta_info["global_token_num"] = batch.batch["attention_mask"].sum(-1).tolist()
     return batch
@@ -129,8 +131,20 @@ def _prepare_actor_update_batch(self, batch):
         "hybrid/online_rows": float(len(keep)),
         "hybrid/expert_group_fraction": len(expert_sources) / len(groups),
     }
-    # Full mini-batches preserve the worker's gradient accumulation scaling.
-    divisor = math.lcm(sd._get_actor_dp_size(self),
+    dp_size = sd._get_actor_dp_size(self)
+    if sd._cfg_get(self, "hybrid_loss_normalization", "reference") == "reference":
+        # Original trainer pads only for DP dispatch, then the actor removes
+        # synthetic rows before mini-batching. Do not round up to a full update.
+        actor_batch.batch["hybrid_padding_mask"] = torch.zeros(len(actor_batch), dtype=torch.bool)
+        actor_batch = _pad_batch(actor_batch, dp_size)
+        if dp_size > 1:
+            from src.verl010_batching import get_seqlen_balanced_partitions
+            lengths = actor_batch.batch["attention_mask"].sum(-1).tolist()
+            partitions = get_seqlen_balanced_partitions(lengths, dp_size, equal_size=True)
+            actor_batch.reorder(torch.tensor([idx for rows in partitions for idx in rows]))
+        actor_batch.meta_info["global_token_num"] = actor_batch.batch["attention_mask"].sum(-1).tolist()
+        return actor_batch
+    divisor = math.lcm(dp_size,
                        self.config.actor_rollout_ref.actor.ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n)
     return _pad_batch(actor_batch, divisor)
 

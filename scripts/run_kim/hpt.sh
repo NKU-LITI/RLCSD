@@ -46,10 +46,10 @@ export WANDB_MODE=${WANDB_MODE:-offline}
 MODEL=${MODEL:-Qwen2.5-Math-7B}
 MODEL_PATH=${MODEL_PATH:-$ROOT_PARENT/llm/$MODEL}
 DATA_DIR=${DATA_DIR:-$ROOT_PARENT/FadePO/data}
-TRAIN_FILE=${TRAIN_FILE:-$DATA_DIR/openr1.1024.8192.hard.parquet}
+TRAIN_FILE=${TRAIN_FILE:-$DATA_DIR/openr1.parquet}
 TEST_FILE=${TEST_FILE:-"[$DATA_DIR/AIME24/test.parquet,$DATA_DIR/AMC23/test.parquet,$DATA_DIR/MATH-500/test.parquet]"}
 N_GPUS_PER_NODE=${N_GPUS_PER_NODE:-8}
-LR=${LR:-1e-6}
+LR=${LR:-5e-6}
 EXP_NAME=${EXP_NAME:-hpt-qwen2.5-math-7b}
 OUTPUT_DIR=${OUTPUT_DIR:-$ROOT/checkpoints/$EXP_NAME}
 exec bash "$ROOT/scripts/_run_verl.sh" "$ROOT/configs/run_kim/hpt.yaml" +ray_kwargs.ray_init.address=local model_path="$MODEL_PATH" train_files="$TRAIN_FILE" val_files="$TEST_FILE" learning_rate="$LR" n_gpus_per_node="$N_GPUS_PER_NODE" experiment_name="$EXP_NAME" output_dir="$OUTPUT_DIR" "$@"

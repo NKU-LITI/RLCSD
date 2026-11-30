@@ -1,17 +1,18 @@
 method: luffy
 model_path: Qwen2.5-Math-7B
 use_lora: false
-learning_rate: 1e-6
-num_epochs: 1
+learning_rate: 5e-6
+num_epochs: 30
 per_device_batch_size: 32
 group_size: 8
+ppo_micro_batch_size: 64
 ppo_mini_batch_size: 64
-max_grad_norm: 80.0
+max_grad_norm: 1.0
 warmup_steps: 0
 weight_decay: 0.01
 max_train_samples: 1000000000
 save_steps: 50
-eval_steps: 25
+eval_steps: 10
 max_prompt_length: 1024
 max_completion_length: 8192
 val_max_completion_length: 8192
@@ -28,7 +29,7 @@ val_top_p: 0.95
 val_top_k: -1
 val_batch_size: 512
 rebuild_opsd_prompts: false
-vllm_gpu_memory_utilization: 0.65
+vllm_gpu_memory_utilization: 0.75
 vllm_tensor_parallel_size: 2
 shuffle: true
 use_swanlab: false
@@ -45,3 +46,10 @@ hybrid_loss_normalization: reference
 hybrid_success_threshold: 0.5
 kl_loss_coef: 0.0
 luffy_mu: 0.1
+
+# Shared verl 0.1 HPT experiment recipe (applies to all three methods).
+total_training_steps: 500
+entropy_coeff: 0.001
+override_rope_theta: 40000
+override_max_position_embeddings: 16384
+hybrid_max_grad_norm: 80.0

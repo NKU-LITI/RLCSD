@@ -36,10 +36,12 @@ def hybrid_policy_loss(old_log_prob, log_prob, advantages, response_mask,
     if expert_mask is None or expert_mask.shape != log_prob.shape[:1]:
         raise ValueError("LUFFY/HPT/GRPO-LUFFY require one expert_mask value per trajectory")
     expert = expert_mask.bool()[:, None]
-    ratio = (log_prob - old_log_prob).clamp(-20, 20).exp()
+    normalization = _sd_cfg(config, "hybrid_loss_normalization", "reference")
+    log_ratio = log_prob - old_log_prob
+    ratio = (log_ratio if normalization == "reference" else log_ratio.clamp(-20, 20)).exp()
     online_loss = -advantages * ratio
     clipped = torch.zeros_like(response_mask, dtype=torch.bool)
-    if method == "grpo_luffy":
+    if method == "grpo_luffy" and normalization != "reference":
         # Keep verl's vanilla GRPO/PPO objective on online trajectories,
         # including asymmetric and dual clipping.
         low = config.clip_ratio_low if config.clip_ratio_low is not None else config.clip_ratio
@@ -74,8 +76,6 @@ def hybrid_policy_loss(old_log_prob, log_prob, advantages, response_mask,
     if not response_mask.any():
         return log_prob.sum() * 0.0, {
             **component_metrics, "actor/expert_token_fraction": 0.0, "actor/pg_clipfrac": 0.0}
-    normalization = _sd_cfg(config, "hybrid_loss_normalization", "framework")
-
     def aggregate(values):
         # Use the full mixed mask for both branches, so their contributions
         # add up to the training objective even for sequence-based reductions.
@@ -86,11 +86,24 @@ def hybrid_policy_loss(old_log_prob, log_prob, advantages, response_mask,
                             loss_agg_mode=loss_agg_mode, **config.global_batch_info)
         raise ValueError("hybrid_loss_normalization must be reference or framework")
 
-    loss = aggregate(losses)
-    with torch.no_grad():
-        component_metrics["actor/grpo_loss"] = aggregate(torch.where(expert, 0.0, online_loss)).item()
-        expert_key = "actor/sft_loss" if method == "hpt" else "actor/luffy_loss"
-        component_metrics[expert_key] = aggregate(torch.where(expert, expert_loss, 0.0)).item()
+    if normalization == "reference":
+        # verl 0.1: RL is a token sum / response width. HPT's separate
+        # SFT branch is a mean over expert tokens, never a mixed-batch sum.
+        online_component = (online_loss * response_mask * ~expert).sum() / response_mask.shape[-1]
+        if method == "hpt":
+            expert_tokens = response_mask * expert
+            expert_component = (-log_prob * expert_tokens).sum() / expert_tokens.sum().clamp_min(1)
+            expert_component = expert_component * float(_sd_cfg(config, "hpt_sft_coef", 1.0))
+        else:
+            expert_component = (expert_loss * response_mask * expert).sum() / response_mask.shape[-1]
+        loss = online_component + expert_component
+    else:
+        loss = aggregate(losses)
+        online_component = aggregate(torch.where(expert, 0.0, online_loss))
+        expert_component = aggregate(torch.where(expert, expert_loss, 0.0))
+    component_metrics["actor/grpo_loss"] = online_component.detach().item()
+    expert_key = "actor/sft_loss" if method == "hpt" else "actor/luffy_loss"
+    component_metrics[expert_key] = expert_component.detach().item()
     active = response_mask.sum().clamp_min(1)
     metrics = {
         **component_metrics,

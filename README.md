@@ -235,8 +235,10 @@ platform pod list they run locally.
 
 Defaults are resolved relative to the repository's parent directory:
 `miniconda3/envs/rlcsd/bin/python`, `llm/Qwen2.5-Math-7B`, and
-`FadePO/data/openr1.1024.8192.hard.parquet`. Validation uses AIME24, AMC23 and
-MATH-500 under `FadePO/data`. Override paths and run settings with environment
+`FadePO/data/openr1.parquet` for HPT/LUFFY/GRPO-LUFFY. The existing GRPO,
+OPSD and RLSD scripts retain `openr1.1024.8192.hard.parquet`; set `TRAIN_FILE`
+explicitly when comparing them. Validation uses AIME24, AMC23 and MATH-500
+under `FadePO/data`. Override paths and run settings with environment
 variables, and append Hydra overrides as arguments:
 
 ```bash
@@ -294,21 +296,39 @@ failed row gets advantage −1/8 and the expert gets +7/8. Unaffected groups kee
 their original advantages. This method requires G≥2 and uses the success
 threshold only; `hpt_switch_gate` does not affect it.
 
-Its KIM defaults use standard-deviation normalization, verl's vanilla GRPO
-objective (including asymmetric/dual clipping) on online rows, framework loss
-aggregation, and no reference-policy KL. Set
-`algorithm.norm_adv_by_std_in_grpo=False` for unstandardized advantages.
+All three methods now default to `hybrid_loss_normalization=reference`,
+following the supplied verl 0.1 implementation:
 
-The defaults follow the reference scripts: unstandardized group advantages,
-unclipped online gradients, and no reference-policy KL. Set
-`+actor_rollout_ref.actor.policy_loss.hybrid_remove_clip=false` to enable PPO
-clipping. Shipped configs use `hybrid_loss_normalization=reference`, i.e.
-`sum(loss)/response_width`, matching `loss_remove_token_mean=True` in the
-reference scripts. Set this option to `framework` to use verl's
-`actor_rollout_ref.actor.loss_agg_mode` instead. Distributed gradient
-accumulation, optimizer scheduling and rollout settings follow RLCSD;
-these launchers do not reproduce the reference experiments' full recipe.
-Zero-loss replicas complete distributed mini-batches.
+- Online RL: sum of masked token losses divided by the padded response width.
+- LUFFY/GRPO-LUFFY expert RL: the same sum/response-width reduction.
+- HPT expert SFT: mean NLL over **expert valid tokens only**, multiplied by
+  `hpt_sft_coef`. It is independently normalized from online RL.
+
+The reference mode also uses the original token-sum Karmarkar-Karp batch
+partitioner and fixed accumulation divisor
+`local_nominal_mini_batch_size / local_nominal_micro_batch_size`, including
+when dynamic token batching produces unequal micro-batches. Stored proximal
+log-probabilities are retained even for a single optimizer mini-batch. Only
+DP dispatch padding is added; it is removed before optimizer mini-batching.
+Zero-loss forward calls keep otherwise empty ranks synchronized without adding
+objectives. The original optional large-gradient skip threshold is separate
+from gradient clipping.
+
+HPT, LUFFY and GRPO-LUFFY KIM recipes share learning rate `5e-6`, 500 rollout
+steps, 128 prompts per rollout, G=8, global nominal mini/micro sizes of 64,
+entropy coefficient `0.001`, clipping norm 1 and gradient-skip threshold 80.
+They use unstandardized group advantages, unclipped RL and no reference KL.
+Hybrid configs also disable the modern rollout IS/rejection corrections by
+default, as these are absent from the reference experiment.
+For Qwen2.5-Math the recipes also set `rope_theta=40000` and
+`max_position_embeddings=16384`. The three KIM wrappers default to the same
+`openr1.parquet`; override `TRAIN_FILE` identically for controlled comparisons.
+Existing GRPO/OPSD/RLSD recipes are not changed to this experimental setup.
+
+Set `+actor_rollout_ref.actor.policy_loss.hybrid_remove_clip=false` for PPO
+clipping. The explicit `framework` normalization option retains the previous
+RLCSD reduction and accumulation behavior (and vanilla GRPO clipping for
+GRPO-LUFFY). It is an alternate objective, not the verl 0.1 reference recipe.
 
 Experts must be trusted, complete text traces in `extra_info.solution`, or in
 an assistant `target` message. Missing/overlong traces raise an error; increase
@@ -329,8 +349,8 @@ SwanLab, console and metrics JSONL). For LUFFY, HPT and GRPO-LUFFY:
 These are signed objective values with the same normalization and
 micro-batch/optimizer-step accumulation as `actor/pg_loss`. An absent branch
 logs zero. They are contributions to the actual training objective, rather
-than losses normalized separately over each branch; centered GRPO losses can
-be close to zero even when their gradients are nonzero.
+than unweighted diagnostic averages; in reference HPT the independent SFT
+normalizer is included. Centered GRPO losses can be close to zero even when their gradients are nonzero.
 
 All methods using the standard PPO trainer also log original rollout metrics:
 
@@ -353,8 +373,16 @@ so they remain comparable across algorithms.
 Run CPU regression checks in an environment with the project dependencies:
 
 ```bash
-PYTHONPATH=third_party/verl:. python -m pytest -q tests/test_hybrid.py tests/test_training_metrics.py
+PYTHONPATH=third_party/verl:. python -m pytest -q tests/test_hybrid.py tests/test_training_metrics.py tests/test_verl010_reference.py
 ```
+
+`tests/test_verl010_reference.py` directly loads losses and masked reducers
+from the sibling `Unify-Post-Training/hpt/verl` checkout. Set
+`VERL010_REFERENCE_ROOT` to use another location; these tests explicitly skip
+if that source is unavailable. They compare loss/gradients across online-only,
+expert-only and mixed batches, the original batch partitions, and a real actor
+AdamW update including entropy and fixed gradient accumulation. These numerical
+checks do not establish equal downstream accuracy across CUDA/FSDP/vLLM versions.
 
 ## Results
 

@@ -870,6 +870,17 @@ class DataParallelPPOActor(BasePPOActor):
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
 
+        # verl 0.1 separates clipping from its optional pre-clip norm
+        # threshold that skips an optimizer update altogether.
+        reference_hybrid = _sd_cfg(self.config, "loss_mode", "vanilla") in ("hpt", "luffy", "grpo_luffy") and _sd_cfg(
+            self.config, "hybrid_loss_normalization", "reference") == "reference"
+        skip_threshold = _sd_cfg(self.config, "hybrid_max_grad_norm", None) if reference_hybrid else None
+        if skip_threshold is not None and grad_norm > float(skip_threshold):
+            self.actor_optimizer.zero_grad()
+            if self.scaler is not None:
+                self.scaler.update()
+            return grad_norm
+
         # if grad_norm is not finite, skip the update
         if self.scaler is not None:
             self.scaler.step(self.actor_optimizer)
@@ -1124,6 +1135,13 @@ class DataParallelPPOActor(BasePPOActor):
         pad_token_id = data.meta_info.get("pad_token_id", 0)
         global_steps = data.meta_info.get("global_steps")
         loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
+        reference_hybrid = loss_mode in ("luffy", "hpt", "grpo_luffy") and _sd_cfg(
+            self.config, "hybrid_loss_normalization", "reference") == "reference"
+        if reference_hybrid:
+            micro_size = self.config.ppo_micro_batch_size_per_gpu
+            if not micro_size or self.config.ppo_mini_batch_size % micro_size:
+                raise ValueError("Reference mini-batch size must be divisible by the nominal micro-batch size")
+            self.gradient_accumulation = self.config.ppo_mini_batch_size // micro_size
 
         select_keys = [
             "responses",
@@ -1145,6 +1163,8 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("teacher_entropy")
         if loss_mode in ("luffy", "hpt", "grpo_luffy"):
             select_keys.append("expert_mask")
+            if "hybrid_padding_mask" in data.batch:
+                select_keys.append("hybrid_padding_mask")
         if loss_mode == "srpo":
             if "token_level_scores" not in data.batch.keys():
                 raise ValueError("srpo requires token_level_scores for correctness routing")
@@ -1183,7 +1203,11 @@ class DataParallelPPOActor(BasePPOActor):
 
         # Split to make minibatch iterator for updating the actor
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
-        mini_batches = data.split(self.config.ppo_mini_batch_size)
+        if reference_hybrid:
+            from src.verl010_batching import prepare_reference_minibatches
+            mini_batches = prepare_reference_minibatches(data, self.config.ppo_mini_batch_size)
+        else:
+            mini_batches = data.split(self.config.ppo_mini_batch_size)
 
         on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1
 
@@ -1214,9 +1238,14 @@ class DataParallelPPOActor(BasePPOActor):
                         "teacher_wrong_multi_position_ids",
                         "teacher_wrong_multi_valid_mask")
                 )
-                micro_batches = self._prepare_update_micro_batches(
-                    mini_batch, needs_teacher_forward=needs_teacher_forward
-                )
+                if reference_hybrid and self.config.use_dynamic_bsz:
+                    from src.verl010_batching import prepare_reference_microbatches
+                    micro_batches = prepare_reference_microbatches(
+                        mini_batch, self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size)
+                else:
+                    micro_batches = self._prepare_update_micro_batches(
+                        mini_batch, needs_teacher_forward=needs_teacher_forward
+                    )
 
                 self.actor_optimizer.zero_grad()
 
@@ -1241,7 +1270,9 @@ class DataParallelPPOActor(BasePPOActor):
                     top_k_distill = int(top_k_distill or 0)
                     use_sparse_topk = need_full_distill and top_k_distill > 0
 
-                    if self.config.use_dynamic_bsz:
+                    if reference_hybrid:
+                        loss_scale_factor = 1 / self.gradient_accumulation
+                    elif self.config.use_dynamic_bsz:
                         loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
                     else:
                         loss_scale_factor = 1 / self.gradient_accumulation
@@ -1378,7 +1409,7 @@ class DataParallelPPOActor(BasePPOActor):
                     if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
                         old_log_prob = model_inputs["old_log_probs"]
                     else:
-                        if on_policy:
+                        if on_policy and not reference_hybrid:
                             old_log_prob = log_prob.detach()
                         else:
                             old_log_prob = model_inputs["old_log_probs"]
@@ -1566,7 +1597,7 @@ class DataParallelPPOActor(BasePPOActor):
                         )
                         micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item()
                         if entropy_coeff != 0:
-                            policy_loss -= entropy_agg * entropy_coeff
+                            policy_loss = policy_loss - entropy_agg * entropy_coeff
 
                     if self.config.use_kl_loss:
                         ref_log_prob = model_inputs["ref_log_prob"]

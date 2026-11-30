@@ -152,13 +152,14 @@ class PolicyLossConfig(BaseConfig):
     srpo_beta: Optional[float] = None
 
     # LUFFY / HPT: defaults match src.hybrid_algos and src.hybrid_main.
-    # "reference" uses sum(loss)/response_width; "framework" uses loss_agg_mode.
-    hybrid_loss_normalization: str = "framework"
+    # "reference": verl 0.1 RL sum/width + HPT expert-token mean.
+    hybrid_loss_normalization: str = "reference"
     hybrid_remove_clip: bool = True
     hybrid_success_threshold: float = 0.5
     luffy_mu: float = 0.1
     hpt_switch_gate: int = 0
     hpt_sft_coef: float = 1.0
+    hybrid_max_grad_norm: Optional[float] = None
 
 
 @dataclass
