@@ -77,7 +77,19 @@ export CKPT=${CKPT:-/mmu_vlm_hdd/zhangliting/kai-verl-fade/llm/Qwen2.5-Math-7B}
 export DEEPMATH_DIR=${DEEPMATH_DIR:-$ROOT/.cache/hpt_eval/DeepMath}
 export SEED=${SEED:-5}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-16384}
-export OUTPUT_ROOT=${OUTPUT_ROOT:-$ROOT/evaluation_outputs_kim/$(basename -- "$(dirname -- "$CKPT")")_$(basename -- "$CKPT")_local_len${MAX_MODEL_LEN}_seed${SEED}}
+# Training checkpoints: <experiment>/<timestamp>/global_step_<step>_hf.
+# Name evaluation outputs after the training run, e.g. rlsd-qwen2.5-math-7b-20261129.130414.
+if [[ -z ${OUTPUT_ROOT:-} ]]; then
+    CKPT_PARENT=$(dirname -- "${CKPT%/}")
+    RUN_TIMESTAMP=$(basename -- "$CKPT_PARENT")
+    if [[ "$RUN_TIMESTAMP" =~ ^[0-9]{8}\.[0-9]{6}$ ]]; then
+        OUTPUT_NAME="$(basename -- "$(dirname -- "$CKPT_PARENT")")-${RUN_TIMESTAMP}"
+    else
+        OUTPUT_NAME=$(basename -- "${CKPT%/}")
+    fi
+    OUTPUT_ROOT="$ROOT/evaluation_outputs_kim/$OUTPUT_NAME"
+fi
+export OUTPUT_ROOT
 export DATASETS=${DATASETS:-aime24 aime25 aime26 amc math500 minerva olympiad arc_c gpqa}
 export DATA_DIR=${DATA_DIR:-$ROOT/data/SRFT-data}
 export HF_HUB_OFFLINE=1
