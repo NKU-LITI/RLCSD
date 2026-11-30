@@ -3,7 +3,7 @@ set -eo pipefail
 ALGORITHM=HPT
 # Set TARGET_HOST=localhost to run here, or an IP/hostname to select a node.
 # Otherwise resolve TARGET_ROLE from the KIM pod list.
-TARGET_HOST=${TARGET_HOST:-}
+TARGET_HOST=${TARGET_HOST:-10.48.49.209}
 TARGET_ROLE=${TARGET_ROLE:-launcher-0}
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 POD_LIST=/etc/kml/ssh_configmap/pod_list
