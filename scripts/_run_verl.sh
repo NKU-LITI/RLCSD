@@ -150,10 +150,10 @@ USE_LORA_LOWER=$(echo "$USE_LORA" | tr '[:upper:]' '[:lower:]')
 USE_CUSTOM_REWARD_FUNCTION_LOWER=$(echo "$USE_CUSTOM_REWARD_FUNCTION" | tr '[:upper:]' '[:lower:]')
 
 case "$METHOD" in
-    grpo|opd|opsd|opsd_ectr|sdpo|rlsd|rlsd_ectr|srpo|rlcsd|luffy|hpt|grpo_luffy)
+    grpo|opd|opsd|opsd_ectr|sdpo|rlsd|rlsd_decay_sft|rlsd_ectr|srpo|rlcsd|luffy|hpt|grpo_luffy)
         ;;
     *)
-        echo "Invalid method '${METHOD}' in ${CONFIG}. Allowed values: grpo, opd, opsd, opsd_ectr, sdpo, rlsd, rlsd_ectr, srpo, rlcsd, luffy, hpt, grpo_luffy" >&2
+        echo "Invalid method '${METHOD}' in ${CONFIG}. Allowed values: grpo, opd, opsd, opsd_ectr, sdpo, rlsd, rlsd_decay_sft, rlsd_ectr, srpo, rlcsd, luffy, hpt, grpo_luffy" >&2
         exit 1
         ;;
 esac
@@ -386,6 +386,22 @@ fi
 PRIVILEGED_TEXT_MODE="$(normalize_privileged_text_mode "$PRIVILEGED_TEXT_MODE")"
 PRIVILEGED_TEXT_SOURCE="$(normalize_privileged_text_source "$PRIVILEGED_TEXT_SOURCE")"
 CORRECT_PRIVILEGED_HINT_SOURCE="$(normalize_correct_privileged_hint_source "$CORRECT_PRIVILEGED_HINT_SOURCE")"
+if [ "$METHOD" = "rlsd_decay_sft" ]; then
+    for arg in "${HYDRA_ARGS[@]}"; do
+        case "${arg#${arg%%[!+]*}}" in
+            actor_rollout_ref.rollout.custom.privileged_text_source=*|actor_rollout_ref.rollout.custom.correct_privileged_hint_source=*)
+                if [ "${arg#*=}" != "gt_cot" ]; then
+                    echo "method=rlsd_decay_sft requires GT privileged sources: ${arg}" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+    done
+    if [ "$PRIVILEGED_TEXT_SOURCE" != "gt_cot" ] || [ "$CORRECT_PRIVILEGED_HINT_SOURCE" != "gt_cot" ]; then
+        echo "method=rlsd_decay_sft requires privileged_text_source=gt_cot and correct_privileged_hint_source=gt_cot" >&2
+        exit 1
+    fi
+fi
 
 resolve_abs_path() {
     python3 - "$1" <<'PY'
@@ -533,6 +549,20 @@ for key in beta jsd_token_clip teacher_mode \
     val=$(Y $key "")
     [ -n "$val" ] && [ "$val" != "None" ] && ALGO="$ALGO +actor_rollout_ref.actor.policy_loss.${key}=${val}"
 done
+if [ "$METHOD" = "rlsd_decay_sft" ]; then
+    for key in expert_prefix_start_ratio expert_prefix_end_ratio \
+               expert_prefix_decay_start_ratio expert_prefix_decay_end_ratio expert_prefix_decay_type \
+               rlsd_guidance_start rlsd_guidance_end \
+               rlsd_guidance_decay_start_ratio rlsd_guidance_decay_end_ratio rlsd_guidance_decay_type \
+               sft_coef_schedule rl_coef_schedule sft_coef rl_coef; do
+        val=$(Y "$key" "")
+        [ -n "$val" ] && [ "$val" != "None" ] && ALGO="$ALGO +actor_rollout_ref.actor.policy_loss.${key}=${val}"
+    done
+    CLIP_RATIO=$(Y clip_ratio 0.2)
+    ALGO="$ALGO actor_rollout_ref.actor.clip_ratio=${CLIP_RATIO}"
+    ALGO="$ALGO actor_rollout_ref.actor.clip_ratio_low=${CLIP_RATIO}"
+    ALGO="$ALGO actor_rollout_ref.actor.clip_ratio_high=${CLIP_RATIO}"
+fi
 if [ "$METHOD" != "grpo" ] && [ "$METHOD" != "opd" ]; then
     ALGO="$ALGO +actor_rollout_ref.rollout.custom.privileged_text_mode=${PRIVILEGED_TEXT_MODE}"
     ALGO="$ALGO +actor_rollout_ref.rollout.custom.privileged_text_source=${PRIVILEGED_TEXT_SOURCE}"
@@ -540,7 +570,7 @@ if [ "$METHOD" != "grpo" ] && [ "$METHOD" != "opd" ]; then
     ALGO="$ALGO +actor_rollout_ref.rollout.custom.thinking_system_prompt=${THINKING_SYSTEM_PROMPT}"
 fi
 case "$METHOD" in
-    rlcsd|opsd_ectr|rlsd_ectr)
+    rlcsd|opsd_ectr|rlsd_ectr|rlsd_decay_sft)
         ALGO="$ALGO +actor_rollout_ref.rollout.custom.correct_privileged_hint_source=${CORRECT_PRIVILEGED_HINT_SOURCE}"
         ;;
 esac
@@ -653,8 +683,8 @@ python3 -m $MAIN \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${MICRO_BS_PER_GPU} \
     actor_rollout_ref.actor.use_dynamic_bsz=True \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${ACTOR_MAX_TOKEN_LEN} \
-    actor_rollout_ref.actor.use_kl_loss=$(case "$METHOD" in luffy|hpt|grpo_luffy) echo "False";; *) echo "True";; esac) \
-    actor_rollout_ref.actor.kl_loss_coef=$(if [ -n "$KL_LOSS_COEF" ] && [ "$KL_LOSS_COEF" != "None" ]; then echo "$KL_LOSS_COEF"; else case "$METHOD" in rlsd|sdpo|srpo|opsd|opd|luffy|hpt|grpo_luffy) echo "0";; *) echo "0.001";; esac; fi) \
+    actor_rollout_ref.actor.use_kl_loss=$(case "$METHOD" in rlsd_decay_sft) Y use_kl_loss false;; luffy|hpt|grpo_luffy) echo "False";; *) echo "True";; esac) \
+    actor_rollout_ref.actor.kl_loss_coef=$(if [ -n "$KL_LOSS_COEF" ] && [ "$KL_LOSS_COEF" != "None" ]; then echo "$KL_LOSS_COEF"; else case "$METHOD" in rlsd|rlsd_decay_sft|sdpo|srpo|opsd|opd|luffy|hpt|grpo_luffy) echo "0";; *) echo "0.001";; esac; fi) \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=${ENTROPY_COEFF} \
     actor_rollout_ref.actor.strategy=fsdp2 \

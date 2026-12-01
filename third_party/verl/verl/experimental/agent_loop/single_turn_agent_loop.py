@@ -55,6 +55,25 @@ class SingleTurnAgentLoop(AgentLoopBase):
             videos=videos,
         )
 
+        expert_prefix = kwargs.get("rlsd_expert_prefix_ids")
+        original_prompt_ids = prompt_ids
+        if expert_prefix is not None:
+            if images is not None or videos is not None:
+                raise ValueError("rlsd_decay_sft 仅支持文本样本")
+            expert_prefix = list(expert_prefix)
+            if len(prompt_ids) > self.prompt_length:
+                raise ValueError("原始问题超过 prompt budget")
+            suffix_budget = response_length - len(expert_prefix)
+            max_model_len = self.rollout_config.get("max_model_len", None)
+            if max_model_len is not None:
+                suffix_budget = min(suffix_budget, int(max_model_len) - len(prompt_ids) - len(expert_prefix))
+            if suffix_budget <= 0:
+                raise ValueError("专家前缀后没有可用的生成空间，请增加 response/context budget")
+            sampling_params = dict(sampling_params)
+            sampling_params.pop("max_tokens", None)
+            sampling_params["max_new_tokens"] = suffix_budget
+            prompt_ids = prompt_ids + expert_prefix
+
         # 3. generate sequences
         metrics = {}
         with simple_timer("generate_sequences", metrics):
@@ -84,6 +103,16 @@ class SingleTurnAgentLoop(AgentLoopBase):
             metrics=metrics,
             extra_fields=output.extra_fields,
         )
+
+        if expert_prefix is not None:
+            suffix_ids = output.response_ids[:suffix_budget]
+            suffix_logprobs = output.response_logprobs
+            output.prompt_ids = original_prompt_ids
+            output.response_ids = expert_prefix + suffix_ids
+            output.response_mask = [1] * len(output.response_ids)
+            if suffix_logprobs is not None:
+                output.response_logprobs = [0.0] * len(expert_prefix) + suffix_logprobs[:len(suffix_ids)]
+            output.extra_fields["rlsd_expert_prefix_length"] = len(expert_prefix)
 
         # keeping the schema consistent with tool_agent_loop
         output.extra_fields.update(

@@ -10,7 +10,7 @@ max_grad_norm: 80.0
 warmup_steps: 0
 weight_decay: 0.01
 max_train_samples: 1000000000
-save_steps: 50
+save_steps: 10
 eval_steps: 25
 max_prompt_length: 1024
 max_completion_length: 8192

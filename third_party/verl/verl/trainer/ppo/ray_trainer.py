@@ -667,6 +667,8 @@ class RayPPOTrainer:
 
         # For agent loop, we need reward model keys to compute score.
         gen_batch.non_tensor_batch.update(batch.non_tensor_batch)
+        if "rlsd_decay_state" in batch.meta_info:
+            gen_batch.meta_info["rlsd_decay_state"] = dict(batch.meta_info["rlsd_decay_state"])
 
         return gen_batch
 
@@ -1580,6 +1582,8 @@ class RayPPOTrainer:
                     [str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object
                 )
 
+                if hasattr(self, "_prepare_decay_rollout"):
+                    self._prepare_decay_rollout(batch)
                 gen_batch = self._get_gen_batch(batch)
 
                 # pass global_steps to trace
@@ -1594,7 +1598,10 @@ class RayPPOTrainer:
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
                             self.async_rollout_manager.start_profile()
-                        gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
+                        if hasattr(self, "_generate_decay_rollout"):
+                            gen_batch_output = self._generate_decay_rollout(gen_batch_output)
+                        else:
+                            gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
 
                         # Self-distillation: prepare GT privileged text while vLLM is still awake
                         if hasattr(self, '_generate_rationales'):
@@ -1688,7 +1695,12 @@ class RayPPOTrainer:
                         )
                     else:  # Recompute old_log_probs
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                            if batch.meta_info.get("rlsd_decay_state", {}).get("expert_prefix_ratio") == 1:
+                                zeros = torch.zeros_like(batch.batch["responses"], dtype=torch.float32)
+                                old_log_prob = DataProto.from_dict(tensors={"old_log_probs": zeros, "entropys": zeros})
+                                old_log_prob_mfu = 0.0
+                            else:
+                                old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
                             entropys = old_log_prob.batch["entropys"]
                             response_masks = batch.batch["response_mask"]
                             actor_config = self.config.actor_rollout_ref.actor

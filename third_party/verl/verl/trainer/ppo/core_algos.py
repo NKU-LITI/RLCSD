@@ -20,7 +20,9 @@ implement PPO-like algorithms.
 
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
+import math
 from collections import defaultdict
+from copy import deepcopy
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -2835,6 +2837,84 @@ def compute_policy_loss_rlsd(old_log_prob, log_prob, advantages, response_mask,
                "rlsd_lam": lam}
     metrics.update(_sd_teacher_metrics(teacher_lp, log_prob, response_mask, kwargs.get("teacher_entropy")))
     return loss, metrics
+
+
+@register_policy_loss("rlsd_decay_sft")
+def compute_policy_loss_rlsd_decay_sft(
+    old_log_prob, log_prob, advantages, response_mask,
+    loss_agg_mode="token-mean", config=None, rollout_is_weights=None,
+    expert_prefix_mask=None, student_rollout_mask=None, decay_state=None, **kwargs):
+    if config is None or decay_state is None:
+        raise ValueError("rlsd_decay_sft requires config and decay_state")
+    rho = float(decay_state["expert_prefix_ratio"])
+    lam = float(decay_state["rlsd_guidance_lambda"])
+    sft_coef = float(decay_state["sft_coef"])
+    rl_coef = float(decay_state["rl_coef"])
+    epsilon_w = float(_sd_cfg(config, "epsilon_w", 0.2))
+    if not 0.0 <= rho <= 1.0 or not 0.0 <= lam <= 1.0 or not 0.0 <= epsilon_w <= 1.0:
+        raise ValueError("rlsd_decay_sft requires rho, lambda and epsilon_w in [0, 1]")
+    if not all(math.isfinite(value) and value >= 0.0 for value in (sft_coef, rl_coef)):
+        raise ValueError("rlsd_decay_sft requires finite, nonnegative loss coefficients")
+    if expert_prefix_mask is None or student_rollout_mask is None:
+        raise ValueError("rlsd_decay_sft requires expert_prefix_mask and student_rollout_mask")
+    if any(mask.shape != log_prob.shape for mask in (response_mask, expert_prefix_mask, student_rollout_mask)):
+        raise ValueError("rlsd_decay_sft masks must have the full response shape")
+    prefix_mask = expert_prefix_mask.bool() & response_mask.bool()
+    suffix_mask = student_rollout_mask.bool() & response_mask.bool()
+    if (prefix_mask & suffix_mask).any() or not torch.equal(prefix_mask | suffix_mask, response_mask.bool()):
+        raise ValueError("rlsd_decay_sft masks must partition response_mask")
+    prefix_mask = prefix_mask.to(dtype=response_mask.dtype)
+    suffix_mask = suffix_mask.to(dtype=response_mask.dtype)
+    sft_loss = _sd_token_mean(-log_prob, prefix_mask)
+    rlsd_loss = log_prob.reshape(-1)[:0].sum()
+    metrics = {
+        "actor/privileged_gap_mean": 0.0,
+        "actor/privileged_weight_mean": 0.0,
+        "actor/privileged_weight_clip_fraction": 0.0}
+    if rho < 1.0 and rl_coef > 0.0 and suffix_mask.any():
+        detached_advantages = advantages.detach()
+        if lam == 0.0:
+            rlsd_loss, policy_metrics = compute_policy_loss_vanilla(
+                old_log_prob=old_log_prob.detach(), log_prob=log_prob,
+                advantages=detached_advantages, response_mask=suffix_mask,
+                loss_agg_mode=loss_agg_mode, config=config,
+                rollout_is_weights=rollout_is_weights)
+            metrics["actor/privileged_weight_mean"] = 1.0
+        else:
+            teacher_lp = kwargs.get("teacher_log_probs")
+            if teacher_lp is None or teacher_lp.shape != log_prob.shape:
+                raise ValueError("rlsd_decay_sft guidance requires full-response teacher_log_probs")
+            teacher_lp = teacher_lp.detach()
+            guided_config = deepcopy(config)
+            if isinstance(guided_config.policy_loss, DictConfig):
+                from omegaconf import open_dict
+                with open_dict(guided_config.policy_loss):
+                    guided_config.policy_loss.lam = lam
+            elif isinstance(guided_config.policy_loss, dict):
+                guided_config.policy_loss["lam"] = lam
+            else:
+                object.__setattr__(guided_config.policy_loss, "lam", lam)
+            rlsd_loss, policy_metrics = compute_policy_loss_rlsd(
+                old_log_prob=old_log_prob.detach(), log_prob=log_prob,
+                advantages=detached_advantages, response_mask=suffix_mask,
+                loss_agg_mode=loss_agg_mode, config=guided_config,
+                rollout_is_weights=rollout_is_weights, teacher_log_probs=teacher_lp)
+            with torch.no_grad():
+                gap = teacher_lp - log_prob.detach()
+                raw_weight = (detached_advantages.sign() * gap).exp()
+                weight = raw_weight.clamp(1 - epsilon_w, 1 + epsilon_w)
+                clipped = (raw_weight < 1 - epsilon_w) | (raw_weight > 1 + epsilon_w)
+                metrics.update({
+                    "actor/privileged_gap_mean": _sd_token_mean(gap, suffix_mask).item(),
+                    "actor/privileged_weight_mean": _sd_token_mean(weight, suffix_mask).item(),
+                    "actor/privileged_weight_clip_fraction": _sd_token_mean(clipped.float(), suffix_mask).item()})
+        metrics.update(policy_metrics)
+    total_loss = sft_coef * sft_loss + rl_coef * rlsd_loss
+    metrics.update({
+        "actor/sft_loss": sft_loss.detach().item(),
+        "actor/rlsd_loss": rlsd_loss.detach().item(),
+        "actor/total_loss": total_loss.detach().item()})
+    return total_loss, metrics
 
 
 @register_policy_loss("rlsd_ectr")

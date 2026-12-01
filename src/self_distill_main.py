@@ -508,7 +508,9 @@ def _align_resp_dim(tensor: torch.Tensor, target_len: int) -> torch.Tensor:
     return tensor[:, :target_len]
 
 
-def _build_teacher_batch_from_prompts(self, teacher_prompts, responses, prefix="teacher") -> DataProto:
+def _build_teacher_batch_from_prompts(
+    self, teacher_prompts, responses, prefix="teacher", response_mask=None, preserve_prompt=False
+) -> DataProto:
     """Pack teacher prompts and sampled responses into model-ready tensors."""
     batch_size = len(teacher_prompts)
     if batch_size == 0:
@@ -522,8 +524,13 @@ def _build_teacher_batch_from_prompts(self, teacher_prompts, responses, prefix="
     teacher_total_budget = _teacher_total_token_budget(self)
     for i in range(batch_size):
         prompt_ids = teacher_prompt_ids_list[i]
-        response_ids = [token for token in responses[i].tolist() if token != pad_id]
+        if response_mask is None:
+            response_ids = [token for token in responses[i].tolist() if token != pad_id]
+        else:
+            response_ids = responses[i][response_mask[i].bool()].tolist()
         max_prompt_tokens = max(teacher_total_budget - len(response_ids), 0)
+        if preserve_prompt and len(prompt_ids) > max_prompt_tokens:
+            raise ValueError("完整 privileged context 与 response 超过 teacher token budget，请增加预算")
         if len(prompt_ids) > max_prompt_tokens:
             prompt_ids = prompt_ids[-max_prompt_tokens:] if max_prompt_tokens > 0 else []
         teacher_input_ids_list.append(prompt_ids + response_ids)
@@ -1129,6 +1136,10 @@ def _compute_teacher_log_probs(self, batch: DataProto) -> DataProto | None:
     """Build teacher-side inputs from GT CoT or successful self-rollouts."""
     loss_mode = _cfg_get(self, "loss_mode", "vanilla")
     self._data_metric_overrides = {}
+    if loss_mode == "rlsd_decay_sft":
+        from src.rlsd_decay_sft import prepare_actor_batch
+
+        return prepare_actor_batch(self, batch)
     if loss_mode not in DISTILL_LOSS_MODES:
         return None
     if loss_mode in RLCSD_LOSS_MODES:
@@ -1196,6 +1207,10 @@ def _judge_rationales(self) -> dict:
     """Return per-step teacher-context metrics when available."""
     metrics = getattr(self, "_rlcsd_step_metrics", {})
     self._rlcsd_step_metrics = {}
+    if _cfg_get(self, "loss_mode", "vanilla") == "rlsd_decay_sft":
+        metrics = dict(metrics)
+        metrics.update(getattr(self, "_decay_step_metrics", {}))
+        self._decay_step_metrics = {}
     return dict(metrics)
 
 
@@ -1341,6 +1356,10 @@ def _apply_patches():
         _ORIGINAL_RLHF_BUILD_MESSAGES = RLHFDataset._build_messages
     RLHFDataset._build_messages = _patched_rlhf_build_messages
 
+    from src.rlsd_decay_sft import generate_rollout, prepare_rollout
+
+    RayPPOTrainer._prepare_decay_rollout = prepare_rollout
+    RayPPOTrainer._generate_decay_rollout = generate_rollout
     RayPPOTrainer._extract_problems_answers_solutions = _extract_problems_answers_solutions
     RayPPOTrainer._generate_rationales = _generate_rationales
     RayPPOTrainer._compute_teacher_log_probs = _compute_teacher_log_probs

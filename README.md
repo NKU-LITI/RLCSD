@@ -562,3 +562,146 @@ If you use this code or the released RLCSD method, please cite:
   year={2026}
 }
 ```
+
+## RLSD-Decay-SFT：专家前缀与 privileged guidance 独立衰减
+
+`method: rlsd_decay_sft` 是独立方法，使用 `configs/run_kim/rlsd_decay_sft.yaml` 和
+`scripts/run_kim/rlsd_decay_sft.sh`，由 `src.self_distill_main` 集成训练模块。
+它不修改已有 RLSD、GRPO、OPSD 或 RLCSD 的默认行为，目标为
+**SFT → SFT + RLSD → RLSD → GRPO**。
+
+### 目标函数与 token 数据流
+
+设问题为 `x`，完整正确专家轨迹的 token IDs 为 `r`，专家前缀比例为 `rho`，
+RLSD guidance 系数为 `lambda`。按 token 数取 `k = int(rho * len(r))`，
+同一问题的所有 G 条 rollout 共用 `r[:k]`，不能按字符截取。
+
+1. 问题经 chat template 构建后，直接追加专家前缀 IDs，student 仅生成 suffix。
+   不把前缀 decode 后重新 tokenize，以免破坏 thinking token、EOS 和边界对齐。
+2. verifier 对 `expert_prefix_ids + student_response_ids` 的完整 response 评分，
+   仍用原有 group reward 和 GRPO advantage normalization。
+3. actor 训练时将完整 response 放在原始问题后，重新计算各 response token 的 log probability。
+   `expert_prefix_mask` 只覆盖专家前缀，`student_rollout_mask` 只覆盖生成 suffix；
+   两者互斥，问题和 padding 不参与任何一个损失。
+4. teacher 复用现有 RLSD privileged template，条件为原始问题、完整 GT solution、
+   专家前缀和已生成 suffix history，只为 suffix 提供 sampled-token log probability。
+   `privileged_text_source` 与 `correct_privileged_hint_source` 强制为 `gt_cot`，
+   不允许以 self rollout 替换 GT。默认 `teacher_mode: snapshot`、
+   `teacher_sync_interval: 10`，沿用 KIM RLSD 的 teacher 更新机制；teacher 不参与反向传播。
+5. 验证和测试仅使用原始问题，绝不提供专家前缀或 privileged solution。
+
+令 `A` 为原有 GRPO advantage，`log_pi` 为当前 actor 对采样 token 的 log probability，
+`old_log_pi` 为 PPO proximal log probability，损失形式为：
+
+```text
+delta_t = stop_gradient(teacher_log_pi_t - log_pi_t)
+w_t = clip(exp(sign(A_t) * delta_t), 1 - epsilon_w, 1 + epsilon_w)
+A'_t = A_t * (1 + lambda * (w_t - 1))
+q_t = exp(log_pi_t - old_log_pi_t)
+L_RL = mean_suffix(-min(q_t * A'_t, clip(q_t, 1-epsilon, 1+epsilon) * A'_t))
+L_SFT = mean_prefix(-log_pi_t)
+L = c_sft * L_SFT + c_rl * L_RL
+```
+
+实现复用已有 RLSD 的 student probability source、direction-aware 权重与 PPO 语义；
+privileged weights 全部 detach。在有效的 `lambda ∈ [0,1]`、`epsilon_w ∈ [0,1)` 下，
+调制不改变 advantage 正负方向。默认 `epsilon=0.2`、`epsilon_w=0.2`，vanilla GRPO 的
+`clip_ratio`、`clip_ratio_low`、`clip_ratio_high` 同为 `0.2`。
+SFT 与 RL 分别按有效 token 归一化；group 重复的专家前缀不能给 SFT 额外 G 倍权重。
+默认关闭 actor KL（`use_kl_loss: false`、`kl_loss_coef: 0.0`）、reward KL 和
+entropy（`entropy_coeff: 0.0`），无需 reference policy；snapshot teacher 不是 reference policy。
+
+### Schedule、系数与 checkpoint resume
+
+配置显式指定 `total_training_steps: 500`。两条 schedule 使用
+`progress = clip((global_step - 1) / max(total_training_steps - 1, 1), 0, 1)`，
+首步保持起点，末步达到终点，不使用 epoch、PPO mini-batch 或 optimizer 内部更新次数。
+checkpoint resume 使用恢复的 global step，不能重新从零开始衰减；续训应保持总步数和
+schedule 配置一致，否则相同 global step 的权重也会改变。
+
+| 字段 | 默认值 | 含义 |
+|------|--------|------|
+| `expert_prefix_start_ratio` / `expert_prefix_end_ratio` | `1.0` / `0.0` | 前缀比例起点 / 终点 |
+| `expert_prefix_decay_start_ratio` / `expert_prefix_decay_end_ratio` | `0.0` / `0.4` | 前缀衰减的训练进度区间 |
+| `expert_prefix_decay_type` | `linear` | `linear`、`cosine` 或 `constant` |
+| `rlsd_guidance_start` / `rlsd_guidance_end` | `0.5` / `0.0` | guidance 起点 / 终点 |
+| `rlsd_guidance_decay_start_ratio` / `rlsd_guidance_decay_end_ratio` | `0.6` / `0.8` | guidance 衰减的训练进度区间 |
+| `rlsd_guidance_decay_type` | `linear` | `linear`、`cosine` 或 `constant` |
+| `sft_coef_schedule` | `prefix_ratio` | 仅允许 `prefix_ratio` 或 `constant` |
+| `rl_coef_schedule` | `inverse_prefix_ratio` | 仅允许 `inverse_prefix_ratio` 或 `constant` |
+| `sft_coef` / `rl_coef` | `1.0` / `1.0` | 对应 coefficient schedule 为 `constant` 时使用的常数 |
+
+对起点值 `v0`、终点值 `v1`、衰减区间 `[a,b]`，令
+`u = clip((progress-a)/(b-a), 0, 1)`：linear 为 `v0+(v1-v0)*u`，
+cosine 为 `v0+(v1-v0)*(1-cos(pi*u))/2`。区间前后分别保持起点和终点；
+`constant` 始终保持起点值，不使用终点值。schedule 的比例应在 `[0,1]` 内且区间有序，
+非法参数应报错，而不是静默修正。两条 decay schedule 可独立设定。
+默认 `c_sft=rho`、`c_rl=1-rho`；切换为 `constant` 后分别使用 `sft_coef`、`rl_coef`，
+不是再乘一次 `rho` 或 `1-rho`。默认前 40% 训练步逐渐移除前缀，
+60% 至 80% 训练步将 guidance 从 0.5 降至 0，最后 20% 为 GRPO。
+
+### 支持范围与边界行为
+
+- 仅支持**纯文本、单轮（single-turn）**训练，不支持多模态输入或多轮工具对话。
+- 必须提供完整、非空且可信的 GT CoT；缺失专家轨迹应直接报错。
+- 专家轨迹、带前缀的 rollout prompt、完整 response 或 teacher privileged context
+  超过相应长度预算时应明确报错，不可静默截断专家、丢弃 GT 或破坏 token 对齐。
+  `max_prompt_length` 仅需容纳原始问题的 chat template；生成时前缀直接追加到 token 输入，
+  训练和 verifier 仍将其放在 response 区。`max_completion_length` 需容纳专家前缀与 suffix
+  的完整 response，而不是给二者各分配一个完整预算；问题、前缀与 suffix 的总长度还需
+  满足 `max_model_len`。默认 1024/8192 沿用 KIM RLSD，长专家轨迹可能需要增大 response 及上下文预算，
+  并同步检查模型上下文和 actor/rollout token budgets，或提前过滤数据。
+- `rho=1`：纯 SFT，跳过 rollout 和 RLSD teacher forward；默认系数为 SFT=1、RL=0。
+- `rho=0, lambda>0`：无专家前缀，按配置的 guidance 权重退化为原有 RLSD。
+- `rho=0, lambda=0`：跳过 teacher forward，严格走原有 vanilla GRPO loss。
+- 专家 token 绝不参与 policy gradient，suffix token 绝不参与 SFT；真实 EOS 保留监督，
+  即使 EOS 与 PAD 使用同一 token ID 也按真实长度而非 ID 区分 padding。
+- 任一分支 mask 为空时该分支安全返回 0；全错组或全对组即使 GRPO advantage 为零，
+  也不能跳过非空专家前缀的 SFT。长度取整得到空前缀时同样适用空 mask 规则。
+
+日志通过现有 TensorBoard/SwanLab/console/file logger 输出：
+`decay/expert_prefix_ratio`、`decay/expert_prefix_length_mean`、`decay/rlsd_guidance_lambda`、
+`decay/sft_coef`、`decay/rl_coef`，以及 `actor/sft_loss`、`actor/rlsd_loss`、
+`actor/total_loss`、`actor/privileged_gap_mean`、`actor/privileged_weight_mean`、
+`actor/privileged_weight_clip_fraction`；长度与组统计为
+`response/expert_prefix_length`、`response/student_generated_length`、`response/full_response_length`、
+`train/all_wrong_group_ratio`、`train/all_correct_group_ratio`。
+
+### 启动、覆盖与 CPU 检查
+
+新 wrapper 保留现有 `run_kim/rlsd.sh` 的 SSH 转发、环境变量、模型与数据路径约定，
+包括默认目标 `10.48.52.28`。显式设置 `TARGET_HOST=localhost` 可避免远程转发。
+训练数据默认 `FadePO/data/openr1.1024.8192.hard.parquet`，验证使用 AIME24、AMC23 和 MATH-500。
+
+```bash
+TARGET_HOST=localhost MODEL_PATH=/path/to/Qwen2.5-Math-7B DATA_DIR=/path/to/data \
+  bash scripts/run_kim/rlsd_decay_sft.sh
+```
+
+YAML 的 schedule 字段由 launcher 转发至 `actor_rollout_ref.actor.policy_loss`。
+命令行修改 schedule 时使用完整 Hydra 路径和 `+`，不要传未解析的平铺 schedule 参数：
+
+```bash
+TARGET_HOST=localhost bash scripts/run_kim/rlsd_decay_sft.sh \
+  +actor_rollout_ref.actor.policy_loss.expert_prefix_decay_type=cosine \
+  +actor_rollout_ref.actor.policy_loss.sft_coef_schedule=constant \
+  +actor_rollout_ref.actor.policy_loss.sft_coef=0.5 \
+  trainer.total_training_steps=500
+
+TARGET_HOST=localhost bash scripts/run_kim/rlsd_decay_sft.sh \
+  resume_dir=/path/to/checkpoints/experiment/timestamp
+```
+
+`resume_dir` 应指向包含 `latest_checkpointed_iteration.txt` 的时间戳运行目录。
+以下为 CPU 回归命令，不启动 Ray/vLLM 或 GPU 训练；运行前需已集成对应训练模块及
+`tests/test_rlsd_decay_sft.py`，并安装项目依赖：
+
+```bash
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=third_party/verl:. \
+  python -m pytest -q tests/test_rlsd_decay_sft.py
+bash -n scripts/_run_verl.sh scripts/run_kim/rlsd_decay_sft.sh
+```
+
+CPU 测试应覆盖上述三种退化的数值一致性、mask 互斥、teacher 无梯度、advantage 符号、
+全错组 SFT、空 mask/EOS/padding、超长输入拒绝、schedule resume 和 baseline 不变性。
+这些检查不能代替真实 CUDA/FSDP/vLLM 集成验证。

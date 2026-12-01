@@ -117,6 +117,7 @@ class DataParallelPPOActor(BasePPOActor):
             "sdpo",
             "srpo",
             "rlsd",
+            "rlsd_decay_sft",
             "rlsd_ectr",
             "rlcsd",
         }
@@ -1135,6 +1136,21 @@ class DataParallelPPOActor(BasePPOActor):
         pad_token_id = data.meta_info.get("pad_token_id", 0)
         global_steps = data.meta_info.get("global_steps")
         loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
+        decay_state = None
+        decay_needs_guidance = False
+        if loss_mode == "rlsd_decay_sft":
+            decay_state = data.meta_info.get("rlsd_decay_state")
+            if not isinstance(decay_state, dict):
+                raise ValueError("rlsd_decay_sft requires data.meta_info['rlsd_decay_state']")
+            rho = float(decay_state["expert_prefix_ratio"])
+            guidance_lambda = float(decay_state["rlsd_guidance_lambda"])
+            if not 0.0 <= rho <= 1.0 or not 0.0 <= guidance_lambda <= 1.0:
+                raise ValueError("rlsd_decay_sft requires rho and lambda in [0, 1]")
+            decay_needs_guidance = rho < 1.0 and guidance_lambda > 0.0 and float(decay_state["rl_coef"]) > 0.0
+            if self.config.entropy_coeff != 0 or (
+                self.config.use_kl_loss and self.config.kl_loss_coef != 0
+            ):
+                raise ValueError("rlsd_decay_sft requires zero entropy and KL loss coefficients")
         reference_hybrid = loss_mode in ("luffy", "hpt", "grpo_luffy") and _sd_cfg(
             self.config, "hybrid_loss_normalization", "reference") == "reference"
         if reference_hybrid:
@@ -1154,7 +1170,9 @@ class DataParallelPPOActor(BasePPOActor):
         ]
         if self.use_prefix_grouper and "prompts" in data.batch.keys():
             select_keys.append("prompts")
-        if self.config.use_kl_loss:
+        if loss_mode == "rlsd_decay_sft":
+            select_keys.extend(("expert_prefix_mask", "student_rollout_mask"))
+        if self.config.use_kl_loss and loss_mode != "rlsd_decay_sft":
             select_keys.append("ref_log_prob")
         # Self-distillation: include teacher data if present
         if "teacher_log_probs" in data.batch.keys():
@@ -1238,6 +1256,8 @@ class DataParallelPPOActor(BasePPOActor):
                         "teacher_wrong_multi_position_ids",
                         "teacher_wrong_multi_valid_mask")
                 )
+                if mini_batch_loss_mode == "rlsd_decay_sft":
+                    needs_teacher_forward = decay_needs_guidance and "teacher_input_ids" in mini_batch.batch
                 if reference_hybrid and self.config.use_dynamic_bsz:
                     from src.verl010_batching import prepare_reference_microbatches
                     micro_batches = prepare_reference_microbatches(
@@ -1263,6 +1283,8 @@ class DataParallelPPOActor(BasePPOActor):
                     calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0)
                     loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
                     need_teacher = loss_mode in ("opsd", "opsd_ectr", "sdpo", "rlsd", "rlsd_ectr", "srpo", "rlcsd")
+                    if loss_mode == "rlsd_decay_sft":
+                        need_teacher = decay_needs_guidance
                     need_full_distill = need_teacher and loss_mode in ("opsd", "opsd_ectr", "sdpo", "srpo") and _sd_cfg(
                         self.config, "full_logit_distill", True
                     )
@@ -1409,7 +1431,7 @@ class DataParallelPPOActor(BasePPOActor):
                     if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
                         old_log_prob = model_inputs["old_log_probs"]
                     else:
-                        if on_policy and not reference_hybrid:
+                        if on_policy and not reference_hybrid and loss_mode != "rlsd_decay_sft":
                             old_log_prob = log_prob.detach()
                         else:
                             old_log_prob = model_inputs["old_log_probs"]
@@ -1425,7 +1447,17 @@ class DataParallelPPOActor(BasePPOActor):
                     policy_loss_fn = get_policy_loss_fn(loss_mode)
 
                     if need_teacher and teacher_outputs is None:
-                        if loss_mode == "rlsd_ectr":
+                        if loss_mode == "rlsd_decay_sft":
+                            if "teacher_input_ids" in model_inputs:
+                                if teacher_inputs is None:
+                                    raise ValueError("rlsd_decay_sft requires complete teacher input tensors")
+                                teacher_outputs = self._teacher_forward(
+                                    teacher_inputs,
+                                    temperature=temperature,
+                                    calculate_entropy=False,
+                                    align_response_by_mask=True)
+                                teacher_lp = teacher_outputs["log_probs"].detach()
+                        elif loss_mode == "rlsd_ectr":
                             assert teacher_correct_inputs is not None and teacher_wrong_inputs is not None, (
                                 f"{loss_mode} requires teacher_correct_* and teacher_wrong_* tensors in the batch."
                             )
@@ -1535,6 +1567,11 @@ class DataParallelPPOActor(BasePPOActor):
                         config=self.config,
                         rollout_is_weights=rollout_is_weights,
                         global_steps=global_steps)
+                    if loss_mode == "rlsd_decay_sft":
+                        loss_kwargs["decay_state"] = decay_state
+                        loss_kwargs["expert_prefix_mask"] = model_inputs["expert_prefix_mask"]
+                        loss_kwargs["student_rollout_mask"] = model_inputs["student_rollout_mask"]
+                        loss_kwargs["teacher_log_probs"] = teacher_lp
                     if loss_mode in ("opsd", "sdpo", "rlsd", "srpo"):
                         loss_kwargs["teacher_log_probs"] = teacher_lp
                         loss_kwargs["teacher_entropy"] = teacher_ent
@@ -1570,7 +1607,12 @@ class DataParallelPPOActor(BasePPOActor):
                     pg_loss, pg_metrics = policy_loss_fn(**loss_kwargs)
                     # Component losses must use the same accumulation scaling
                     # as actor/pg_loss, rather than an unweighted micro-batch mean.
-                    for component_key in ("actor/grpo_loss", "actor/sft_loss", "actor/luffy_loss"):
+                    component_keys = ("actor/grpo_loss", "actor/sft_loss", "actor/luffy_loss")
+                    if loss_mode == "rlsd_decay_sft":
+                        component_keys += (
+                            "actor/rlsd_loss", "actor/total_loss", "actor/privileged_gap_mean",
+                            "actor/privileged_weight_mean", "actor/privileged_weight_clip_fraction")
+                    for component_key in component_keys:
                         if component_key in pg_metrics:
                             metrics[component_key] = (
                                 metrics.get(component_key, 0.0) + pg_metrics.pop(component_key) * loss_scale_factor)
@@ -1590,16 +1632,21 @@ class DataParallelPPOActor(BasePPOActor):
                         micro_batch_metrics.update(rollout_corr_metrics)
 
                     policy_loss = pg_loss
+                    if loss_mode == "rlsd_decay_sft":
+                        response_mask = (
+                            model_inputs["student_rollout_mask"].bool() & response_mask.bool()
+                        ).to(dtype=response_mask.dtype)
                     if calculate_entropy and entropy is not None:
                         entropy_agg = (
-                            entropy.sum() * 0.0 if loss_mode in ("luffy", "hpt", "grpo_luffy") and not response_mask.any()
+                            entropy.sum() * 0.0
+                            if loss_mode in ("luffy", "hpt", "grpo_luffy", "rlsd_decay_sft") and not response_mask.any()
                             else agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
                         )
                         micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item()
                         if entropy_coeff != 0:
                             policy_loss = policy_loss - entropy_agg * entropy_coeff
 
-                    if self.config.use_kl_loss:
+                    if self.config.use_kl_loss and loss_mode != "rlsd_decay_sft":
                         ref_log_prob = model_inputs["ref_log_prob"]
                         # compute kl loss
                         kld = kl_penalty(

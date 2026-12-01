@@ -128,6 +128,20 @@ class PolicyLossConfig(BaseConfig):
     tau: Optional[float] = None
     lam: float = 0.5
     teacher_sync_interval: int = 10
+    expert_prefix_start_ratio: float = 1.0
+    expert_prefix_end_ratio: float = 0.0
+    expert_prefix_decay_start_ratio: float = 0.0
+    expert_prefix_decay_end_ratio: float = 0.4
+    expert_prefix_decay_type: str = "linear"
+    rlsd_guidance_start: float = 0.5
+    rlsd_guidance_end: float = 0.0
+    rlsd_guidance_decay_start_ratio: float = 0.6
+    rlsd_guidance_decay_end_ratio: float = 0.8
+    rlsd_guidance_decay_type: str = "linear"
+    sft_coef_schedule: str = "prefix_ratio"
+    rl_coef_schedule: str = "inverse_prefix_ratio"
+    sft_coef: float = 1.0
+    rl_coef: float = 1.0
     # ECTR variants: contrastive teacher-target/evidence parameters.
     opsd_ectr_alpha: float = 0.5
     opsd_ectr_log_w_floor: float = -30.0

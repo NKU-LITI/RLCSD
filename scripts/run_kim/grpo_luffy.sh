@@ -3,7 +3,7 @@ set -eo pipefail
 ALGORITHM=GRPO_LUFFY
 # Set TARGET_HOST=localhost to run here, or an IP/hostname to select a node.
 # Otherwise resolve TARGET_ROLE from the KIM pod list.
-TARGET_HOST=${TARGET_HOST:-}
+TARGET_HOST=${TARGET_HOST:-10.48.49.209}
 TARGET_ROLE=${TARGET_ROLE:-launcher-0}
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 POD_LIST=/etc/kml/ssh_configmap/pod_list
@@ -46,10 +46,10 @@ export WANDB_MODE=${WANDB_MODE:-offline}
 MODEL=${MODEL:-Qwen2.5-Math-7B}
 MODEL_PATH=${MODEL_PATH:-$ROOT_PARENT/llm/$MODEL}
 DATA_DIR=${DATA_DIR:-$ROOT_PARENT/FadePO/data}
-TRAIN_FILE=${TRAIN_FILE:-$DATA_DIR/openr1.parquet}
+TRAIN_FILE=${TRAIN_FILE:-$DATA_DIR/openr1.1024.8192.hard.parquet}
 TEST_FILE=${TEST_FILE:-"[$DATA_DIR/AIME24/test.parquet,$DATA_DIR/AMC23/test.parquet,$DATA_DIR/MATH-500/test.parquet]"}
 N_GPUS_PER_NODE=${N_GPUS_PER_NODE:-8}
 LR=${LR:-5e-6}
 EXP_NAME=${EXP_NAME:-grpo_luffy-qwen2.5-math-7b}
 OUTPUT_DIR=${OUTPUT_DIR:-$ROOT/checkpoints/$EXP_NAME}
-exec bash "$ROOT/scripts/_run_verl.sh" "$ROOT/configs/run_kim/grpo_luffy.yaml" +ray_kwargs.ray_init.address=local model_path="$MODEL_PATH" train_files="$TRAIN_FILE" val_files="$TEST_FILE" learning_rate="$LR" n_gpus_per_node="$N_GPUS_PER_NODE" experiment_name="$EXP_NAME" output_dir="$OUTPUT_DIR" "$@"
+exec bash "$ROOT/scripts/_run_verl.sh" "$ROOT/configs/run_kim/grpo_luffy.yaml" +ray_kwargs.ray_init.address=local trainer.total_epochs=1 trainer.total_training_steps=null model_path="$MODEL_PATH" train_files="$TRAIN_FILE" val_files="$TEST_FILE" learning_rate="$LR" n_gpus_per_node="$N_GPUS_PER_NODE" experiment_name="$EXP_NAME" output_dir="$OUTPUT_DIR" "$@"
